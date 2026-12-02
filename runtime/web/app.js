@@ -236,7 +236,9 @@ async function loadFiles() {
   if (!device || fileBusy) return;
   fileBusy = true; fileStatus("Получаем каталог…"); renderFileBreadcrumbs();
   try {
-    const response = await filesRequest("PROPFIND");
+    // Без заголовка Depth сервер трактует PROPFIND как Depth: 0 и отдаёт
+    // только сам каталог — список файлов оставался пустым.
+    const response = await filesRequest("PROPFIND", filePath, undefined, { Depth: "1" });
     const xml = new DOMParser().parseFromString(await response.text(), "application/xml");
     if (xml.querySelector("parsererror")) throw new Error("Некорректный ответ WebDAV");
     const rows = [...xml.getElementsByTagNameNS("DAV:", "response")].map((item) => {

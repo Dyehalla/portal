@@ -128,9 +128,10 @@ async fn serve_listener(
     state: Arc<ServiceState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let app = Router::new()
-        .route("/{*path}", any(webdav))
-        .with_state(state);
+    // Router в axum 0.7 не принимает синтаксис /{*path} (это axum 0.8).
+    // fallback ловит любой путь и работает в обеих версиях: разбор пути всё
+    // равно делает сам обработчик через request.uri().path().
+    let app = Router::new().fallback(any(webdav)).with_state(state);
     let _ = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown.wait_for(|closed| *closed).await;

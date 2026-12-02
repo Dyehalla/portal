@@ -214,6 +214,14 @@ impl LocalApi {
                 .route("/api/v1/account/device", post(account_device))
                 .route("/api/v1/terminal/session", post(create_terminal_session))
                 .route(
+                    "/api/v1/files/:device_id",
+                    axum::routing::any(proxy_files_root),
+                )
+                .route(
+                    "/api/v1/files/:device_id/",
+                    axum::routing::any(proxy_files_root),
+                )
+                .route(
                     "/api/v1/files/:device_id/*path",
                     axum::routing::any(proxy_files),
                 )
@@ -275,6 +283,17 @@ impl LocalApi {
         let token_result = crate::platform::linux::api_token::remove(&self.token_file);
         task_result.and(token_result)
     }
+}
+
+async fn proxy_files_root(
+    state: State<ApiState>,
+    Path(device_id): Path<String>,
+    request: Request,
+) -> Response {
+    // Корень опубликованного каталога: axum 0.7 не сопоставляет *path
+    // с пустым остатком пути, поэтому фронтенд (/api/v1/files/<id>/)
+    // раньше получал 404 при открытии File Explorer.
+    proxy_files(state, Path((device_id, String::new())), request).await
 }
 
 async fn proxy_files(
