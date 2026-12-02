@@ -1,4 +1,5 @@
 //! Structured local API view. Credentials and private configuration stay out of it.
+use portal_net::model::ServicePorts;
 use serde::Serialize;
 use std::net::SocketAddr;
 
@@ -10,6 +11,7 @@ pub(crate) struct Snapshot {
     pub interface: Interface,
     pub network: Option<Network>,
     pub peers: Vec<Peer>,
+    pub services: ServicePorts,
     pub stats: Stats,
     pub terminal: Option<Terminal>,
     pub files: Option<FileService>,
@@ -73,6 +75,7 @@ pub(crate) struct Peer {
     pub outgoing_tcp: Option<Vec<u16>>,
     pub terminal: Option<bool>,
     pub files: Option<bool>,
+    pub services: ServicePorts,
     pub traffic: Option<Traffic>,
 }
 

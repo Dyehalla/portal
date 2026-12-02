@@ -25,7 +25,7 @@ DATA = {
     'interface': {'name': 'portal0', 'listen': '0.0.0.0:51820', 'public_key': 'b' * 64, 'addresses': ['10.20.0.1/32', 'fd00::1/128']},
     'network': {'device_id': 'local', 'device_name': 'Ноутбук', 'network_id': 'network', 'revision': 7, 'user_id': 'owner', 'user_name': 'Анна', 'policy_revision': 3, 'policy_pending': False, 'coordinator_connected': True, 'lease_active': True, 'lease_remaining_seconds': 600},
     'peers': [
-        {'public_key': 'c' * 64, 'device_id': 'server', 'owned': True, 'name': 'Сервер <img src=x onerror=alert(1)>', 'endpoint': '192.0.2.1:51820', 'path': 'offline', 'allowed_ips': ['10.20.0.2/32'], 'keepalive_seconds': 25, 'incoming_tcp': [22], 'outgoing_tcp': [443], 'terminal': True, 'traffic': {'tx_bytes': 2048, 'rx_bytes': 1024, 'tx_packets': 2, 'rx_packets': 1}},
+        {'public_key': 'c' * 64, 'device_id': 'server', 'owned': True, 'name': 'Сервер <img src=x onerror=alert(1)>', 'endpoint': '192.0.2.1:51820', 'path': 'offline', 'allowed_ips': ['10.20.0.2/32'], 'keepalive_seconds': 25, 'incoming_tcp': [22], 'outgoing_tcp': [443], 'terminal': True, 'services': {'terminal': 32222, 'future-service': 9443}, 'traffic': {'tx_bytes': 2048, 'rx_bytes': 1024, 'tx_packets': 2, 'rx_packets': 1}},
         {'public_key': 'd' * 64, 'device_id': 'incoming', 'owned': False, 'name': 'Только входящие', 'endpoint': None, 'path': 'probing', 'allowed_ips': ['10.20.0.3/32'], 'keepalive_seconds': None, 'incoming_tcp': [22], 'outgoing_tcp': [], 'traffic': None},
     ],
     'stats': {'received_udp_packets': 123, 'received_tun_packets': 42, 'dropped_packets': 3, 'udp_send_errors': 2, 'timer_send_errors': 1},
@@ -63,6 +63,10 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith('/api/'):
+            if self.path == '/api/v1/local-files':
+                if not self.authorized():
+                    return self.reply(401, {'message': 'invalid token'})
+                return self.reply(200, {'root_dir': state['file_root']})
             if self.path == '/api/v1/account':
                 if not self.authorized():
                     return self.reply(401, {'message': 'invalid token'})
@@ -76,6 +80,12 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return self.reply(401, {'message': 'invalid token'})
+        if self.path == '/api/v1/local-files':
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if not body['root_dir'].startswith('/'):
+                return self.reply(400, {'message': 'Введите абсолютный путь'})
+            state['file_root'] = body['root_dir']
+            return self.reply(200, body)
         if self.path.startswith('/api/v1/account'):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if self.path == '/api/v1/account':
@@ -194,7 +204,32 @@ def run(browser, base):
     browser.wait("document.querySelectorAll('.nav-link:not([hidden])').length === 6 && document.getElementById('network-title').textContent === 'Сеть и аккаунт' && document.getElementById('network-subtitle').hidden", 'a previously connected network opens with all tabs')
     browser.call('WebDriver:Navigate', {'url': base + '/?bookmark=1#files'})
     browser.wait("!document.getElementById('app').hidden && !document.getElementById('files').hidden && location.hash === '#files' && location.search === '?bookmark=1'", 'opening a bookmark restores the files tab for a connected network')
+    browser.wait("document.getElementById('files-settings-open').hidden", 'folder settings are hidden when the local file service is disabled')
+    state['data']['files'] = {'enabled': True}
+    state['file_root'] = '/srv/portal-files'
+    browser.js("document.getElementById('refresh').click()")
+    browser.wait("!document.getElementById('files-settings-open').hidden", 'enabled local file service exposes folder settings')
+    browser.js("document.getElementById('files-settings-open').click()")
+    browser.wait("document.getElementById('files-settings-dialog').open && document.getElementById('files-root').value === '/srv/portal-files'", 'folder settings show the current path')
+    browser.js("document.getElementById('files-root').value='relative';document.getElementById('files-settings-form').requestSubmit()")
+    browser.wait("!document.getElementById('files-settings-error').hidden && document.getElementById('files-root').value === 'relative' && !document.getElementById('files-settings-save').disabled", 'failed save leaves the entered path available to edit')
+    browser.js("document.getElementById('files-root').value='/srv/Новые файлы';document.getElementById('files-settings-form').requestSubmit()")
+    browser.wait("!document.getElementById('files-settings-dialog').open && document.getElementById('toast').textContent === 'Папка обмена сохранена'", 'successful save closes the dialog and confirms the change')
+    browser.js("document.getElementById('files-settings-open').click()")
+    browser.wait("document.getElementById('files-settings-dialog').open && document.getElementById('files-root').value === '/srv/Новые файлы'", 'reopening settings shows the stored path')
+    browser.js("document.getElementById('files-settings-close').click()")
     browser.open_page('terminal')
+    browser.wait("document.querySelector('#terminal-device option[value=server]:enabled')", 'running terminal with permission is selectable')
+    browser.js("const select=document.getElementById('terminal-device');select.value='server';select.dispatchEvent(new Event('change'))")
+    browser.wait("!document.getElementById('terminal-open').disabled", 'selecting the available service enables the terminal action')
+    removed = state['data']['peers'][0]['services'].pop('terminal')
+    state['data']['peers'][0]['files'] = True
+    browser.js("document.getElementById('refresh').click()")
+    browser.wait("document.querySelector('#terminal-device option[value=server]:disabled') && !document.getElementById('terminal-device').value && document.getElementById('terminal-open').disabled && document.querySelector('#files-device option[value=server]:disabled').textContent.includes('недоступен')", 'a grant alone enables neither service and withdrawal clears the selection')
+    state['data']['peers'][0]['services']['terminal'] = removed
+    del state['data']['peers'][0]['files']
+    browser.js("document.getElementById('refresh').click()")
+    browser.wait("document.querySelector('#terminal-device option[value=server]:enabled')", 'terminal access returns after a fresh announcement')
     browser.wait("document.getElementById('connection-status').textContent.includes('не подтверждён') && !document.getElementById('connect').disabled", 'endpoint does not imply a direct connection')
     browser.wait("document.getElementById('device-count').textContent === '3' && !document.querySelector('#app img')", 'merged page counts current device and peers without duplicates and escapes names')
     browser.open_page('map')
@@ -203,6 +238,7 @@ def run(browser, base):
     browser.open_page('devices')
     browser.js("document.querySelector('#device-list [data-device=\"'+'c'.repeat(64)+'\"]').click()")
     browser.wait("!document.querySelector('#devices .connection-card') && document.getElementById('details-dialog').contains(document.getElementById('connection-card')) && document.getElementById('details-dialog').open && document.getElementById('peer-detail-list').textContent.includes('443') && document.getElementById('peer-detail-list').textContent.includes('25 с')", 'real permissions, traffic and keepalive')
+    browser.wait("document.getElementById('peer-detail-list').textContent.includes('Удалённый терминал · TCP 32222') && document.getElementById('peer-detail-list').textContent.includes('future-service · TCP 9443')", 'the device details list every advertised service and its remote port')
     browser.js("document.getElementById('close-details').click();document.getElementById('connect').click()")
     browser.wait("document.getElementById('connect').disabled", 'pending request disables duplicate submission')
     browser.wait("document.getElementById('connection-status').textContent.includes('Прямой') && !document.getElementById('connect').disabled", 'verified command refreshes runtime state')

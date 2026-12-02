@@ -17,16 +17,16 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, body::Bytes};
-use portal_net::policy::{DEFAULT_FILE_PORT, DEFAULT_TERMINAL_PORT};
+use portal_net::model::{FILE_SERVICE, TERMINAL_SERVICE};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, ServiceTargetError};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
@@ -41,8 +41,8 @@ struct ApiState {
 }
 
 struct TerminalTicket {
-    target: std::net::IpAddr,
-    port: u16,
+    device_id: String,
+    target: SocketAddr,
     user: String,
     expires_at: Instant,
 }
@@ -116,6 +116,12 @@ impl Drop for SecretText {
 #[derive(Serialize)]
 struct CommandResponse {
     message: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalFileSettings {
+    root_dir: PathBuf,
 }
 
 /// Serve the local HTTP API and remove its token file when it stops.
@@ -215,6 +221,12 @@ impl LocalApi {
                 .route("/api/v1/account/device", post(account_device))
                 .route("/api/v1/terminal/session", post(create_terminal_session))
                 .route(
+                    "/api/v1/local-files",
+                    get(local_file_settings)
+                        .post(save_local_file_settings)
+                        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+                )
+                .route(
                     "/api/v1/files/:device_id",
                     axum::routing::any(proxy_files_root),
                 )
@@ -286,6 +298,54 @@ impl LocalApi {
     }
 }
 
+impl ApiState {
+    fn service_target(
+        &self,
+        device_id: &str,
+        id: &str,
+        direct: bool,
+    ) -> Result<SocketAddr, (StatusCode, &'static str)> {
+        self.runtime
+            .lock()
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "runtime state is unavailable",
+                )
+            })?
+            .remote_service(device_id, id, direct)
+            .map_err(|error| match error {
+                ServiceTargetError::Forbidden => (
+                    StatusCode::FORBIDDEN,
+                    "Нет разрешения на подключение к сервису",
+                ),
+                ServiceTargetError::Unavailable => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Сервис недоступен на этом устройстве",
+                ),
+                ServiceTargetError::NoPath => {
+                    (StatusCode::BAD_GATEWAY, "Нет прямого пути до устройства")
+                }
+            })
+    }
+
+    async fn connect_service(
+        &self,
+        agent: &crate::managed::Agent,
+        device_id: &str,
+        id: &str,
+    ) -> Result<SocketAddr, (StatusCode, String)> {
+        self.service_target(device_id, id, false)
+            .map_err(|(code, message)| (code, message.to_owned()))?;
+        agent
+            .connect(device_id.to_owned())
+            .await
+            .map_err(|error| (StatusCode::BAD_GATEWAY, error))?;
+        self.service_target(device_id, id, true)
+            .map_err(|(code, message)| (code, message.to_owned()))
+    }
+}
+
 async fn proxy_files_root(
     state: State<ApiState>,
     Path(device_id): Path<String>,
@@ -321,62 +381,15 @@ async fn proxy_files(
             "некорректный идентификатор устройства",
         );
     }
-    if let Err(error) = agent.connect(device_id.clone()).await {
-        return api_plain(StatusCode::BAD_GATEWAY, &error);
-    }
-    let snapshot = match state
-        .runtime
-        .lock()
-        .map_err(|_| ())
-        .and_then(|runtime| runtime.snapshot().map_err(|_| ()))
+    let target = match state
+        .connect_service(&agent, &device_id, FILE_SERVICE)
+        .await
     {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            return api_plain(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "runtime state is unavailable",
-            );
-        }
-    };
-    let Some(peer) = snapshot
-        .peers
-        .iter()
-        .find(|peer| peer.device_id.as_deref() == Some(device_id.as_str()))
-    else {
-        return api_plain(
-            StatusCode::FORBIDDEN,
-            "target device is absent from the active network map",
-        );
-    };
-    if peer.files != Some(true) {
-        return api_plain(
-            StatusCode::FORBIDDEN,
-            "file access is not granted for this device",
-        );
-    }
-    if peer.path != "direct" {
-        return api_plain(
-            StatusCode::BAD_GATEWAY,
-            "target device has no available direct path",
-        );
-    }
-    let Some(target) = peer
-        .allowed_ips
-        .iter()
-        .find_map(|value| value.split('/').next()?.parse::<std::net::IpAddr>().ok())
-    else {
-        return api_plain(
-            StatusCode::BAD_GATEWAY,
-            "target device has no virtual address",
-        );
-    };
-    let port = snapshot.files.map_or(DEFAULT_FILE_PORT, |files| files.port);
-    let host = match target {
-        std::net::IpAddr::V4(value) => value.to_string(),
-        std::net::IpAddr::V6(value) => format!("[{value}]"),
+        Ok(target) => target,
+        Err((status, error)) => return api_plain(status, &error),
     };
     let target_url = format!(
-        "http://{host}:{port}{}",
+        "http://{target}{}",
         if path.starts_with('/') {
             path
         } else {
@@ -384,6 +397,8 @@ async fn proxy_files(
         }
     );
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(900))
         .build();
@@ -498,6 +513,31 @@ async fn handle_snapshot(
         .snapshot()
         .map(Json)
         .map_err(|e| api_error(StatusCode::SERVICE_UNAVAILABLE, &e))
+}
+
+async fn local_file_settings(
+    State(state): State<ApiState>,
+) -> Result<Json<LocalFileSettings>, (StatusCode, Json<CommandResponse>)> {
+    let root_dir = state
+        .runtime
+        .lock()
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Агент недоступен"))?
+        .file_root()
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, &error))?;
+    Ok(Json(LocalFileSettings { root_dir }))
+}
+
+async fn save_local_file_settings(
+    State(state): State<ApiState>,
+    Json(settings): Json<LocalFileSettings>,
+) -> Result<Json<LocalFileSettings>, (StatusCode, Json<CommandResponse>)> {
+    let root_dir = state
+        .runtime
+        .lock()
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Агент недоступен"))?
+        .set_file_root(settings.root_dir)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, &error))?;
+    Ok(Json(LocalFileSettings { root_dir }))
 }
 
 fn local_public_key(runtime: &Arc<Mutex<Runtime>>) -> Result<String, String> {
@@ -760,55 +800,20 @@ async fn create_terminal_session(
             "достигнут лимит одновременных терминальных сессий",
         ));
     }
-    // Establish or verify the direct path before issuing a ticket. The ticket is
-    // short lived and can be consumed exactly once by the WebSocket handshake.
-    agent
-        .connect(request.device_id.clone())
+    let target = state
+        .connect_service(&agent, &request.device_id, TERMINAL_SERVICE)
         .await
-        .map_err(|e| api_error(StatusCode::BAD_GATEWAY, &e))?;
-    let snapshot = state
-        .runtime
-        .lock()
-        .map_err(|_| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "runtime state is unavailable",
-            )
-        })?
-        .snapshot()
-        .map_err(|e| api_error(StatusCode::SERVICE_UNAVAILABLE, &e))?;
-    let peer = snapshot
-        .peers
-        .iter()
-        .find(|peer| peer.device_id.as_deref() == Some(request.device_id.as_str()))
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::FORBIDDEN,
-                "target device is absent from the active network map",
-            )
-        })?;
-    if peer.terminal != Some(true) {
+        .map_err(|(status, error)| api_error(status, &error))?;
+    // The listener may have stopped while its last announcement is still valid.
+    if !tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target))
+        .await
+        .is_ok_and(|result| result.is_ok())
+    {
         return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "terminal access is not granted for this device",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Терминал недоступен на этом устройстве",
         ));
     }
-    if peer.path != "direct" {
-        return Err(api_error(
-            StatusCode::BAD_GATEWAY,
-            "target device has no available direct path",
-        ));
-    }
-    let target = peer
-        .allowed_ips
-        .iter()
-        .find_map(|value| value.split('/').next()?.parse::<std::net::IpAddr>().ok())
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::BAD_GATEWAY,
-                "target device has no virtual address",
-            )
-        })?;
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     let ticket = bytes
@@ -826,11 +831,8 @@ async fn create_terminal_session(
     sessions.insert(
         ticket.clone(),
         TerminalTicket {
+            device_id: request.device_id,
             target,
-            port: snapshot
-                .terminal
-                .as_ref()
-                .map_or(DEFAULT_TERMINAL_PORT, |terminal| terminal.port),
             user,
             expires_at: Instant::now()
                 + Duration::from_secs(crate::terminal::session::SESSION_TTL_SECONDS),
@@ -886,7 +888,15 @@ async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
             .await;
         return;
     };
-    let host = match session.target {
+    if state.service_target(&session.device_id, TERMINAL_SERVICE, true) != Ok(session.target) {
+        let _ = socket
+            .send(Message::Text(
+                r#"{"type":"error","message":"Терминал недоступен на этом устройстве"}"#.into(),
+            ))
+            .await;
+        return;
+    }
+    let host = match session.target.ip() {
         std::net::IpAddr::V4(address) => address.to_string(),
         std::net::IpAddr::V6(address) => format!("[{address}]"),
     };
@@ -900,7 +910,7 @@ async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
             "-o",
             "ConnectTimeout=12",
             "-p",
-            &session.port.to_string(),
+            &session.target.port().to_string(),
             &format!("{}@{host}", session.user),
         ])
         .stdin(Stdio::piped())
@@ -940,11 +950,7 @@ async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
         return;
     }
     let active_guard = state.active_terminal_sessions.clone();
-    let _ = socket
-        .send(Message::Text(
-            r#"{"type":"status","status":"connected"}"#.into(),
-        ))
-        .await;
+    let mut connected = false;
     let mut stdout_buffer = vec![0u8; crate::terminal::session::MAX_OUTPUT_FRAME];
     let mut stderr_buffer = vec![0u8; crate::terminal::session::MAX_STDERR_FRAME];
     let mut stdout_open = true;
@@ -971,7 +977,23 @@ async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
                 }
             }
             result = stdout.read(&mut stdout_buffer), if stdout_open => {
-                match result { Ok(0) => stdout_open = false, Ok(size) => { if socket.send(Message::Binary(stdout_buffer[..size].to_vec())).await.is_err() { break } idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(crate::terminal::session::IDLE_TIMEOUT_SECONDS)); }, Err(_) => break }
+                match result {
+                    Ok(0) => stdout_open = false,
+                    Ok(size) => {
+                        if !connected {
+                            let status = Message::Text(r#"{"type":"status","status":"connected"}"#.into());
+                            if socket.send(status).await.is_err() {
+                                break;
+                            }
+                            connected = true;
+                        }
+                        if socket.send(Message::Binary(stdout_buffer[..size].to_vec())).await.is_err() {
+                            break;
+                        }
+                        idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(crate::terminal::session::IDLE_TIMEOUT_SECONDS));
+                    }
+                    Err(_) => break,
+                }
             }
             result = stderr.read(&mut stderr_buffer), if stderr_open => {
                 match result { Ok(0) => stderr_open = false, Ok(size) => { let message = serde_json::json!({"type":"stderr", "data": String::from_utf8_lossy(&stderr_buffer[..size])}).to_string(); if socket.send(Message::Text(message.into())).await.is_err() { break; } idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(crate::terminal::session::IDLE_TIMEOUT_SECONDS)); }, Err(_) => break }

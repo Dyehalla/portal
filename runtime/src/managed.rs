@@ -156,6 +156,14 @@ pub(crate) struct ManagedState {
     pub connected: bool,
 }
 
+impl ManagedState {
+    pub(crate) fn active_services<'a>(&self, peer: &'a Peer) -> Option<&'a ServicePorts> {
+        let report = peer.services.as_ref()?;
+        let now = policy::coordinator_time(&self.map, self.map_received_at).ok()?;
+        (self.deadline > Instant::now() && report.expires_at > now).then_some(&report.ports)
+    }
+}
+
 pub(crate) struct Agent {
     pub config: ManagedConfig,
     pub access: Arc<AccessControl>,
@@ -201,6 +209,7 @@ impl Agent {
             result = self.policies() => result,
             result = self.incoming() => result,
             result = self.discovery() => result,
+            result = self.publish_services() => result,
             result = self.desired_policies() => result,
         };
         self.access.block();
@@ -217,6 +226,39 @@ impl Agent {
             .as_ref()
             .ok_or("managed state unavailable")?;
         Ok((state.map.clone(), state.local.clone(), state.deadline))
+    }
+
+    async fn publish_services(&self) -> Result<(), String> {
+        let mut published = None;
+        let mut next_heartbeat = Instant::now();
+        loop {
+            let running = self
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state unavailable")?
+                .service_inventory();
+            if published.as_ref() != Some(&running)
+                || (!running.is_empty() && Instant::now() >= next_heartbeat)
+            {
+                match self.client.publish_services(&running).await {
+                    Ok(()) => {
+                        published = Some(running);
+                        next_heartbeat = Instant::now() + Duration::from_secs(10);
+                    }
+                    Err(ClientError::Http(404)) => {
+                        // Maps from older coordinators contain no announcements.
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        published = None;
+                        self.transient(&error)?;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     async fn apply(&self, map: NetworkMap, started: Instant) -> Result<(), String> {

@@ -2,6 +2,7 @@ const $ = (id) => document.getElementById(id);
 const number = new Intl.NumberFormat("ru-RU");
 const tokenStorageKey = "portal.local-api-token";
 const pageLinks = [...document.querySelectorAll(".nav-link[data-page]")];
+const serviceNames = new Map([["terminal", "Удалённый терминал"], ["files", "File Explorer"]]);
 let token = "";
 let session = 0;
 let snapshot = null;
@@ -22,8 +23,9 @@ let bulkBusy = false;
 let bulkRefreshing = false;
 let terminalSocket = null;
 let terminalInstance = null;
+let terminalOpening = false;
 let filePath = [];
-let fileBusy = false;
+let fileListing = null;
 const knownPolicies = new Map();
 const connectErrors = new Map();
 let receivedAt = 0;
@@ -156,8 +158,10 @@ function signOut(message = "") {
   for (const request of requests) request.abort();
   connecting.clear();
   closeTerminal();
-  filePath = [];
-  if ($("files-list")) $("files-list").replaceChildren();
+  resetFiles();
+  $("files-settings-dialog").close();
+  $("files-settings-open").disabled = false;
+  $("files-root").value = "";
   refreshing = false;
   accountBusy = false;
   $("network-submit").disabled = false;
@@ -181,29 +185,52 @@ function terminalStatus(message, error = false) {
   $("terminal-status").textContent = message;
   $("terminal-status").classList.toggle("error", error);
 }
-function renderTerminalDevices() {
-  const select = $("terminal-device");
-  if (!select || !snapshot) return;
-  const current = select.value;
-  select.replaceChildren(new Option("Выберите устройство", ""));
-  for (const peer of networkDevices().filter((peer) => peer.device_id && !peer.local)) {
-    const option = new Option(`${nameOf(peer)} · ${peer.online === true ? "онлайн" : "оффлайн"}${peer.terminal === true ? "" : " · нет разрешения"}`, peer.device_id);
-    option.disabled = peer.terminal !== true;
-    select.append(option);
-  }
-  if ([...select.options].some((option) => option.value === current)) select.value = current;
+function serviceDataAvailable() {
+  return snapshot?.healthy && !stale && !expired();
 }
-function renderFileDevices() {
-  const select = $("files-device");
-  if (!select || !snapshot) return;
-  const current = select.value;
-  select.replaceChildren(new Option("Выберите устройство", ""));
-  for (const peer of networkDevices().filter((peer) => peer.device_id && !peer.local)) {
-    const option = new Option(`${nameOf(peer)} · ${peer.online === true ? "онлайн" : "оффлайн"}${peer.files === true ? "" : " · нет разрешения"}`, peer.device_id);
-    option.disabled = peer.files !== true;
-    select.append(option);
+function serviceUnavailableReason(peer, id) {
+  if (peer[id] !== true) return "нет разрешения";
+  if (!serviceDataAvailable() || !peer.services?.[id]) return "сервис недоступен";
+  return "";
+}
+function renderServiceDevices() {
+  const peers = networkDevices().filter((peer) => peer.device_id && !peer.local);
+  for (const id of ["terminal", "files"]) {
+    const select = $(`${id}-device`);
+    const current = select.value;
+    const options = peers.map((peer) => {
+      const reason = serviceUnavailableReason(peer, id);
+      const option = new Option(reason ? `${nameOf(peer)} · ${reason}` : nameOf(peer), peer.device_id);
+      option.disabled = !!reason;
+      return option;
+    });
+    select.replaceChildren(new Option("Выберите устройство", ""), ...options);
+    if (options.some((option) => option.value === current && !option.disabled)) {
+      select.value = current;
+    } else if (current) {
+      if (id === "files") {
+        resetFiles();
+        fileStatus("Файловый сервис недоступен", true);
+      } else if (!terminalSocket) {
+        terminalStatus("Терминал недоступен", true);
+      }
+    }
   }
-  if ([...select.options].some((option) => option.value === current)) select.value = current;
+  updateServiceControls();
+}
+function updateServiceControls() {
+  $("terminal-open").disabled =
+    !!terminalSocket || terminalOpening || !serviceDataAvailable() || !$("terminal-device").value;
+  const filesUnavailable = !serviceDataAvailable() || !$("files-device").value;
+  for (const id of ["files-refresh", "files-upload", "files-mkdir"]) $(id).disabled = filesUnavailable;
+  $("files-up").disabled = filesUnavailable || !filePath.length;
+}
+function resetFiles() {
+  fileListing?.abort();
+  fileListing = null;
+  filePath = [];
+  $("files-list").replaceChildren();
+  $("files-breadcrumbs").replaceChildren();
 }
 function fileStatus(message, error = false) {
   $("files-status").textContent = message;
@@ -213,13 +240,16 @@ function fileUrl(device, path = filePath) {
   const encoded = path.map((part) => encodeURIComponent(part)).join("/");
   return `/api/v1/files/${encodeURIComponent(device)}/${encoded}`;
 }
-async function filesRequest(method, path = filePath, body = undefined, headers = {}) {
-  const response = await fetch(fileUrl($("files-device").value, path), {
+async function filesRequest(method, path = filePath, body = undefined, headers = {}, signal) {
+  const device = $("files-device").value;
+  if (!device || !serviceDataAvailable()) throw new Error("Файловый сервис недоступен");
+  const response = await fetch(fileUrl(device, path), {
     method,
     headers: { Authorization: `Bearer ${token}`, ...headers },
     body,
     cache: "no-store",
     credentials: "omit",
+    signal,
   });
   if (!response.ok && response.status !== 207) {
     const text = await response.text().catch(() => "");
@@ -235,13 +265,19 @@ function renderFileBreadcrumbs() {
 }
 async function loadFiles() {
   const device = $("files-device").value;
-  if (!device || fileBusy) return;
-  fileBusy = true; fileStatus("Получаем каталог…"); renderFileBreadcrumbs();
+  if (!device || !serviceDataAvailable()) return;
+  fileListing?.abort();
+  const listing = new AbortController();
+  fileListing = listing;
+  fileStatus("Получаем каталог…");
+  renderFileBreadcrumbs();
+  updateServiceControls();
   try {
     // Без заголовка Depth сервер трактует PROPFIND как Depth: 0 и отдаёт
     // только сам каталог — список файлов оставался пустым.
-    const response = await filesRequest("PROPFIND", filePath, undefined, { Depth: "1" });
+    const response = await filesRequest("PROPFIND", filePath, undefined, { Depth: "1" }, listing.signal);
     const xml = new DOMParser().parseFromString(await response.text(), "application/xml");
+    if (fileListing !== listing) return;
     if (xml.querySelector("parsererror")) throw new Error("Некорректный ответ WebDAV");
     const rows = [...xml.getElementsByTagNameNS("DAV:", "response")].map((item) => {
       const href = item.getElementsByTagNameNS("DAV:", "href")[0]?.textContent || "";
@@ -264,8 +300,11 @@ async function loadFiles() {
       list.append(row);
     }
     fileStatus(`${rows.length} объектов`);
-  } catch (error) { fileStatus(error.message, true); }
-  finally { fileBusy = false; }
+  } catch (error) {
+    if (fileListing === listing) fileStatus(error.message, true);
+  } finally {
+    if (fileListing === listing) fileListing = null;
+  }
 }
 function closeTerminal() {
   if (terminalSocket) {
@@ -274,27 +313,30 @@ function closeTerminal() {
     terminalSocket = null;
   }
   if ($("terminal-close")) $("terminal-close").disabled = true;
-  if ($("terminal-open")) $("terminal-open").disabled = false;
+  updateServiceControls();
 }
 async function openTerminal(event) {
   event.preventDefault();
-  if (!snapshot || terminalSocket) return;
+  if (!serviceDataAvailable() || terminalSocket || terminalOpening) return;
   const deviceId = $("terminal-device").value;
   const user = $("terminal-user").value.trim() || "portal";
   if (!deviceId) return;
-  $("terminal-open").disabled = true;
+  const openingSession = session;
+  terminalOpening = true;
+  updateServiceControls();
   terminalStatus("Проверяем разрешение и прямой путь…");
-  if (!terminalInstance) {
-    terminalInstance = new window.Terminal({ convertEol: true, cursorBlink: true });
-    terminalInstance.open($("terminal-screen"));
-    terminalInstance.onResize(({ cols, rows }) => {
-      if (terminalSocket?.readyState === WebSocket.OPEN)
-        terminalSocket.send(JSON.stringify({ type: "resize", cols, rows }));
-    });
-  }
-  terminalInstance.clear();
   try {
+    if (!terminalInstance) {
+      terminalInstance = new window.Terminal({ convertEol: true, cursorBlink: true });
+      terminalInstance.open($("terminal-screen"));
+      terminalInstance.onResize(({ cols, rows }) => {
+        if (terminalSocket?.readyState === WebSocket.OPEN)
+          terminalSocket.send(JSON.stringify({ type: "resize", cols, rows }));
+      });
+    }
+    terminalInstance.clear();
     const data = await api("terminal/session", { device_id: deviceId, user });
+    if (openingSession !== session || $("terminal-device").value !== deviceId) return;
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(`${protocol}//${location.host}/api/v1/terminal/ws`);
     terminalSocket = socket;
@@ -316,12 +358,14 @@ async function openTerminal(event) {
         } catch { terminalInstance.write(event.data); }
       } else terminalInstance.write(new Uint8Array(event.data));
     };
-    socket.onclose = () => { if (terminalSocket === socket) { terminalSocket = null; $("terminal-close").disabled = true; $("terminal-open").disabled = false; terminalStatus("Сессия закрыта"); } };
+    socket.onclose = () => { if (terminalSocket === socket) { terminalSocket = null; $("terminal-close").disabled = true; updateServiceControls(); terminalStatus("Сессия закрыта"); } };
     socket.onerror = () => terminalStatus("WebSocket терминала недоступен", true);
     terminalInstance.onData((data) => { if (socket.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data)); });
   } catch (error) {
-    terminalStatus(error.message, true);
-    $("terminal-open").disabled = false;
+    if (openingSession === session) terminalStatus(error.message, true);
+  } finally {
+    terminalOpening = false;
+    updateServiceControls();
   }
 }
 
@@ -435,6 +479,7 @@ async function refresh() {
     $("agent-state").classList.add("error");
     $("local-status").textContent = "Нет связи с агентом";
     stale = true;
+    renderServiceDevices();
     updateLease();
     renderMap();
   } finally {
@@ -488,6 +533,7 @@ function currentDevice() {
     owned: true,
     local: true,
     online: true,
+    services: snapshot.services,
     allowed_ips: snapshot.interface.addresses,
   };
 }
@@ -591,6 +637,7 @@ function render(data) {
   const connected = !!data.network;
   const updateNavigation = !snapshot || hadNetwork !== connected;
   snapshot = data;
+  $("files-settings-open").hidden = !data.files?.enabled;
   if (updateNavigation) {
     navigate();
     $("network-title").textContent = connected ? "Сеть и аккаунт" : "Подключиться к сети";
@@ -634,13 +681,16 @@ function render(data) {
     `Обновлено в ${new Date().toLocaleTimeString("ru-RU")}`;
   renderDiagnostics();
   renderPeers();
-  renderTerminalDevices();
-  renderFileDevices();
+  renderServiceDevices();
   updateLease();
 }
 function updateLease() {
   if (!snapshot) return;
-  if (mapExpired !== expired()) { mapExpired = expired(); renderMap(); }
+  if (mapExpired !== expired()) {
+    mapExpired = expired();
+    renderMap();
+    renderServiceDevices();
+  }
   const network = snapshot.network;
   showError(
     $("lease-warning"),
@@ -879,6 +929,9 @@ function renderPeerDetails() {
     ...(knownPolicies.has(peer.device_id) ? [["Разрешения устройства", policyState(knownPolicies.get(peer.device_id))]] : []),
     ["Присутствие агента", peer.online === true ? "Онлайн по данным координатора" : peer.online === false ? "Оффлайн по данным координатора" : "Нет данных координатора"],
     ["Состояние пути от этого устройства", pathLabel(peer)],
+    ["Работающие сервисы", serviceDataAvailable() && peer.services
+      ? Object.entries(peer.services).map(([id, port]) => `${serviceNames.get(id) || id} · TCP ${port}`).join(", ") || "Нет"
+      : "Нет данных"],
     ["Адреса Portal", peer.allowed_ips.join(", ") || "Не назначены"],
     ["UDP endpoint", peer.endpoint || "Не задан"],
     ["Исходящий TCP-доступ", ports(peer.outgoing_tcp)],
@@ -967,11 +1020,60 @@ $("connect").addEventListener("click", async () => {
 });
 
 $("terminal-form").addEventListener("submit", openTerminal);
+$("terminal-device").addEventListener("change", updateServiceControls);
 $("terminal-close").addEventListener("click", () => {
   closeTerminal();
   terminalStatus("Сессия закрыта");
 });
-$("files-device").addEventListener("change", () => { filePath = []; loadFiles(); });
+$("files-settings-open").addEventListener("click", async () => {
+  const current = session;
+  const button = $("files-settings-open");
+  button.disabled = true;
+  try {
+    const settings = await api("local-files");
+    if (current !== session) return;
+    $("files-root").value = settings.root_dir;
+    $("files-root").readOnly = false;
+    $("files-settings-save").disabled = false;
+    $("files-settings-close").disabled = false;
+    showError($("files-settings-error"), "");
+    $("files-settings-dialog").showModal();
+  } catch (error) {
+    if (current === session) toast(error.message, true);
+  } finally {
+    if (current === session) button.disabled = false;
+  }
+});
+$("files-settings-close").addEventListener("click", () => $("files-settings-dialog").close());
+$("files-settings-dialog").addEventListener("cancel", (event) => {
+  if ($("files-settings-save").disabled) event.preventDefault();
+});
+$("files-settings-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const save = $("files-settings-save");
+  if (save.disabled) return;
+  const input = $("files-root");
+  const close = $("files-settings-close");
+  const current = session;
+  save.disabled = close.disabled = input.readOnly = true;
+  showError($("files-settings-error"), "");
+  try {
+    await api("local-files", { root_dir: input.value });
+    if (current !== session) return;
+    $("files-settings-dialog").close();
+    toast("Папка обмена сохранена");
+  } catch (error) {
+    if (current === session) showError($("files-settings-error"), error.message);
+  } finally {
+    if (current === session) save.disabled = close.disabled = input.readOnly = false;
+  }
+});
+$("files-device").addEventListener("change", () => {
+  resetFiles();
+  updateServiceControls();
+  if ($("files-device").value) loadFiles();
+  else fileStatus("Выберите устройство с доступным файловым сервисом.");
+});
 $("files-refresh").addEventListener("click", () => loadFiles());
 $("files-up").addEventListener("click", () => { if (filePath.length) { filePath.pop(); loadFiles(); } });
 $("files-upload").addEventListener("change", async (event) => {
@@ -1142,8 +1244,7 @@ async function loadAccount(current = session) {
     renderAccount();
     renderAccessRequests();
     renderPeers();
-    renderTerminalDevices();
-    renderFileDevices();
+    renderServiceDevices();
     refreshBulkResults(current);
     refreshMapPolicies(current);
   } catch (error) {
@@ -1199,7 +1300,7 @@ $("network-form").addEventListener("submit", async event => {
     if (file?.size > 32768) throw new Error("PEM-файл должен быть не больше 32 КиБ.");
     const data = await api("account", { address: $("coordinator").value, ...(registering ? {user_name: $("user-name").value.trim()} : {token: $("user-token").value.trim()}), ...(file ? {ca_pem: await file.text()} : {}) });
     if (current !== session) return;
-    account = data; accountStale = !!data.error; $("user-token").value = ""; renderAccount(); renderPeers(); renderTerminalDevices(); renderFileDevices();
+    account = data; accountStale = !!data.error; $("user-token").value = ""; renderAccount(); renderPeers(); renderServiceDevices();
     if (data.error) throw new Error(data.error);
     if (!data.needs_device) { await api("account/activate", {name: data.device_name}); if (current === session) await refresh(); }
     else $("device-name").focus();
@@ -1243,7 +1344,7 @@ $("copy-peer-key").addEventListener("click", async () => {
 function policyState(policy) {
   return policy.applied_revision === policy.revision ? `Применено · ревизия ${policy.revision}` : `Сохранено, ожидает устройства · ревизия ${policy.revision}. Подтверждена ревизия ${policy.applied_revision}. Старый доступ ограничен сроком ранее выданной карты.`;
 }
-const permissionServices = [{terminal: true, name: "Удалённый терминал"}, {files: true, name: "File Explorer"}];
+const permissionServices = [...serviceNames].map(([id, name]) => ({[id]: true, name}));
 function permissionSources() {
   const devices = new Map();
   for (const peer of [...(snapshot?.peers || []), ...(account?.devices || []).map(registryPeer), ...(snapshot ? [currentDevice()] : [])]) {

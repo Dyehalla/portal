@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -105,13 +105,41 @@ pub fn lease_deadline(map: &NetworkMap, request_started: Instant) -> Result<Inst
 pub const DEFAULT_TERMINAL_PORT: u16 = 2222;
 pub const DEFAULT_FILE_PORT: u16 = 2223;
 
+pub fn validate_service_ports(ports: &ServicePorts) -> Result<(), &'static str> {
+    if ports.len() > 32
+        || ports.iter().any(|(id, port)| {
+            *port == 0
+                || id.is_empty()
+                || id.len() > 32
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+    {
+        return Err("invalid service inventory");
+    }
+    Ok(())
+}
+
+pub fn coordinator_time(map: &NetworkMap, received_at: Instant) -> Result<u64, String> {
+    let elapsed = received_at.elapsed().as_secs();
+    Ok(unix_now()?.max(map.generated_at.saturating_add(elapsed)))
+}
+
 pub fn compile(
     map: &NetworkMap,
     local: &Permissions,
     expected_key: PeerKey,
     previous: Option<&NetworkMap>,
 ) -> Result<AccessRules, String> {
-    compile_with_terminal(map, local, expected_key, previous, None)
+    compile_with_service_ports(
+        map,
+        local,
+        expected_key,
+        previous,
+        &ServicePorts::new(),
+        Instant::now(),
+    )
 }
 
 /// Compile network ACLs and optionally map the dedicated terminal permission to
@@ -135,6 +163,21 @@ pub fn compile_with_services(
     previous: Option<&NetworkMap>,
     terminal_port: Option<u16>,
     file_port: Option<u16>,
+) -> Result<AccessRules, String> {
+    let ports = [(TERMINAL_SERVICE, terminal_port), (FILE_SERVICE, file_port)]
+        .into_iter()
+        .filter_map(|(id, port)| Some((id.to_owned(), port?)))
+        .collect();
+    compile_with_service_ports(map, local, expected_key, previous, &ports, Instant::now())
+}
+
+pub fn compile_with_service_ports(
+    map: &NetworkMap,
+    local: &Permissions,
+    expected_key: PeerKey,
+    previous: Option<&NetworkMap>,
+    local_services: &ServicePorts,
+    map_received_at: Instant,
 ) -> Result<AccessRules, String> {
     if map.protocol_version != PROTOCOL_VERSION
         || map.network_id.is_empty()
@@ -178,6 +221,8 @@ pub fn compile_with_services(
         local_addresses: vec![map.device.ipv4.into(), map.device.ipv6.into()],
         ..Default::default()
     };
+    let now = Instant::now();
+    let coordinator_now = coordinator_time(map, map_received_at)?;
     for peer in &map.peers {
         validate_device(&peer.device)?;
         let key = public_key(&peer.device.public_key)?;
@@ -202,39 +247,41 @@ pub fn compile_with_services(
         let local_ports = local.get(&key_hex(&key)).cloned().unwrap_or_default();
         let mut incoming_tcp = confirmed
             .tcp
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|p| local_ports.tcp.contains(p))
             .collect::<Vec<_>>();
-        if let Some(port) = terminal_port
-            && confirmed.terminal
-            && local_ports.terminal
-            && !incoming_tcp.contains(&port)
-        {
-            incoming_tcp.push(port);
+        for (id, &port) in local_services {
+            if confirmed.allows_service(id, port)
+                && local_ports.allows_service(id, port)
+                && !incoming_tcp.contains(&port)
+            {
+                incoming_tcp.push(port);
+            }
         }
-        if let Some(port) = file_port
-            && confirmed.files
-            && local_ports.files
-            && !incoming_tcp.contains(&port)
-        {
-            incoming_tcp.push(port);
-        }
-        let mut outgoing_tcp = peer.outgoing.tcp.clone();
-        // A client-only agent uses the default service ports for outgoing grants.
-        let outgoing_terminal_port = terminal_port.unwrap_or(DEFAULT_TERMINAL_PORT);
-        let outgoing_file_port = file_port.unwrap_or(DEFAULT_FILE_PORT);
-        if peer.outgoing.terminal && !outgoing_tcp.contains(&outgoing_terminal_port) {
-            outgoing_tcp.push(outgoing_terminal_port);
-        }
-        if peer.outgoing.files && !outgoing_tcp.contains(&outgoing_file_port) {
-            outgoing_tcp.push(outgoing_file_port);
+        let mut outgoing_services = BTreeMap::new();
+        if let Some(services) = &peer.services {
+            validate_service_ports(&services.ports)?;
+            if services.expires_at > map.generated_at.saturating_add(SERVICE_TTL_SECONDS) {
+                return Err("invalid service advertisement expiry".into());
+            }
+            if services.expires_at > coordinator_now {
+                let until = now + Duration::from_secs(services.expires_at - coordinator_now);
+                for (id, &port) in &services.ports {
+                    if peer.outgoing.allows_service(id, port) && !peer.outgoing.tcp.contains(&port)
+                    {
+                        outgoing_services.insert(port, until);
+                    }
+                }
+            }
         }
         rules.peers.insert(
             key,
             PeerAccess {
                 addresses: vec![peer.device.ipv4.into(), peer.device.ipv6.into()],
                 incoming_tcp,
-                outgoing_tcp,
+                outgoing_tcp: peer.outgoing.tcp.clone(),
+                outgoing_services,
             },
         );
     }
@@ -379,6 +426,7 @@ mod tests {
             peers: vec![Peer {
                 device: remote,
                 online: true,
+                services: None,
                 policy_revision: 3,
                 incoming: ports,
                 outgoing: PeerPermissions::default(),
@@ -473,24 +521,37 @@ mod tests {
     }
 
     #[test]
-    fn client_only_device_can_use_granted_remote_services() {
+    fn client_uses_only_advertised_remote_ports_with_service_grants() {
         let mut map = map();
         let own = public_key(&map.device.public_key).unwrap();
         let remote = public_key(&map.peers[0].device.public_key).unwrap();
+        map.peers[0].outgoing.terminal = true;
         let local = &map.policy.permissions;
-        let outgoing = &mut map.peers[0].outgoing;
-        outgoing.terminal = true;
-        outgoing.files = true;
-
         let rules = compile_with_services(&map, local, own, None, None, None).unwrap();
-        assert_eq!(
-            rules.peers[&remote].outgoing_tcp,
-            [DEFAULT_TERMINAL_PORT, DEFAULT_FILE_PORT]
-        );
+        assert!(rules.peers[&remote].outgoing_services.is_empty());
         assert_eq!(rules.peers[&remote].incoming_tcp, [443]);
 
+        map.peers[0].services = Some(ServiceAdvertisement {
+            ports: ServicePorts::from([
+                (TERMINAL_SERVICE.into(), 9222),
+                (FILE_SERVICE.into(), 9223),
+            ]),
+            expires_at: map.generated_at + SERVICE_TTL_SECONDS,
+        });
         let rules = compile_with_services(&map, local, own, None, Some(2224), Some(2225)).unwrap();
-        assert_eq!(rules.peers[&remote].outgoing_tcp, [2224, 2225]);
+        assert!(rules.peers[&remote].outgoing_tcp.is_empty());
+        assert_eq!(
+            rules.peers[&remote]
+                .outgoing_services
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [9222]
+        );
+
+        map.peers[0].services.as_mut().unwrap().expires_at = map.generated_at;
+        let rules = compile_with_services(&map, local, own, None, None, None).unwrap();
+        assert!(rules.peers[&remote].outgoing_services.is_empty());
     }
 
     #[test]

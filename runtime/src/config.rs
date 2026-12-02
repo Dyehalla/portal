@@ -1,5 +1,7 @@
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
+use std::path::{Path, PathBuf};
 
 use portal::{AllowedIp, PeerKey};
 use zeroize::Zeroize;
@@ -25,6 +27,7 @@ pub mod defaults {
 
 /// Configuration for one foreground runtime instance.
 pub struct RuntimeConfig {
+    pub config_file: Option<PathBuf>,
     pub web_profile_file: Option<PathBuf>,
     pub coordinator: Option<ManagedConfig>,
     pub tun_name: String,
@@ -276,6 +279,7 @@ impl FileConfig {
 
     pub fn into_runtime(self, private_key: SecretKey) -> RuntimeConfig {
         RuntimeConfig {
+            config_file: None,
             web_profile_file: Some(self.private_key_file.with_extension("profile.json")),
             coordinator: Some(self.coordinator),
             tun_name: self.tun_name,
@@ -292,6 +296,45 @@ impl FileConfig {
             terminal: self.terminal,
             files: self.files,
         }
+    }
+
+    pub(crate) fn save_file_root(path: &Path, root: &Path) -> Result<(), String> {
+        let result = (|| {
+            // Write through an existing config symlink so its target and relative paths stay intact.
+            let path = path.canonicalize()?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::other("ожидался обычный файл конфигурации"));
+            }
+            let mut config: serde_json::Value = serde_json::from_reader(file)?;
+            let files = config
+                .get_mut("files")
+                .and_then(serde_json::Value::as_object_mut)
+                .filter(|files| {
+                    files.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+                })
+                .ok_or_else(|| std::io::Error::other("файловый сервис отключён в конфигурации"))?;
+            files.insert("root_dir".into(), serde_json::to_value(root)?);
+
+            let mut temp =
+                tempfile::NamedTempFile::new_in(path.parent().expect("config directory"))?;
+            serde_json::to_writer_pretty(&mut temp, &config)?;
+            temp.write_all(b"\n")?;
+            let temp_metadata = temp.as_file().metadata()?;
+            if (temp_metadata.uid(), temp_metadata.gid()) != (metadata.uid(), metadata.gid()) {
+                fchown(temp.as_file(), Some(metadata.uid()), Some(metadata.gid()))?;
+            }
+            temp.as_file().set_permissions(metadata.permissions())?;
+            temp.as_file().sync_all()?;
+            temp.persist(path)?;
+            Ok::<(), std::io::Error>(())
+        })();
+        result.map_err(|error| format!("Не удалось сохранить папку обмена: {error}"))
     }
 }
 

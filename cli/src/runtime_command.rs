@@ -59,9 +59,12 @@ pub(crate) fn run_command(args: &[String]) -> Result<(), String> {
     let options = parse_options(args, &["no-dual-stack", "no-auto-routes"])?;
     if let Some(path) = configuration_file(&options, Path::new(defaults::CONFIG_FILE))? {
         validate_options(&options, &["config"], &[])?;
+        let path = std::path::absolute(path).map_err(|error| error.to_string())?;
         let config = FileConfig::load(&path)?;
         let key = load_startup_key(&config.private_key_file, false)?;
-        return portal_runtime::run(config.into_runtime(key));
+        let mut runtime = config.into_runtime(key);
+        runtime.config_file = Some(path);
+        return portal_runtime::run(runtime);
     }
     validate_options(
         &options,
@@ -153,6 +156,7 @@ pub(crate) fn run_command(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     let private_key = load_startup_key(private_key_file, !profile_exists)?;
     portal_runtime::run(RuntimeConfig {
+        config_file: None,
         web_profile_file: options
             .is_empty()
             .then(|| private_key_file.with_extension("profile.json")),

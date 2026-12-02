@@ -82,6 +82,28 @@ pub struct PeerPermissions {
 
 pub type Permissions = BTreeMap<String, PeerPermissions>;
 
+pub const TERMINAL_SERVICE: &str = "terminal";
+pub const FILE_SERVICE: &str = "files";
+pub const SERVICE_TTL_SECONDS: u64 = 45;
+
+pub type ServicePorts = BTreeMap<String, u16>;
+
+impl PeerPermissions {
+    pub fn allows_service(&self, id: &str, port: u16) -> bool {
+        match id {
+            TERMINAL_SERVICE => self.terminal,
+            FILE_SERVICE => self.files,
+            _ => self.tcp.contains(&port),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceAdvertisement {
+    pub ports: ServicePorts,
+    pub expires_at: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DevicePolicy {
     pub revision: u64,
@@ -109,6 +131,8 @@ pub struct Peer {
     /// Presence reported by the coordinator from the peer's latest map request.
     #[serde(default)]
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<ServiceAdvertisement>,
     pub policy_revision: u64,
     /// Peer -> this device; destination ports belong to this device.
     pub incoming: PeerPermissions,

@@ -396,6 +396,93 @@ async fn pending_poll(
 }
 
 #[tokio::test]
+async fn live_service_inventory_is_scoped_to_its_device_and_updates_waiting_maps() {
+    let fixture = Fixture::new();
+    let coordinator = fixture.open().await;
+    let app = coordinator.test_router();
+    let owner = user(&app, "service-owner").await;
+    let sender = device(&app, token(&owner), 101).await;
+    let receiver = device(&app, token(&owner), 102).await;
+    let unrelated = device(&app, token(&owner), 103).await;
+    assert_eq!(
+        publish(&app, &sender, 0, tcp_permissions(&receiver, &[443]))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let previous = map(&app, &receiver).await;
+    assert!(previous["peers"][0]["services"].is_null());
+
+    let endpoint = "/api/v1/device/services";
+    let inventory = json!({"future-service":9443,"files":32223});
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            endpoint,
+            Some(token(&owner)),
+            inventory.clone()
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            endpoint,
+            Some(token(&sender)),
+            json!({"files":0})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let poll = pending_poll(&app, &receiver, &previous).await;
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            endpoint,
+            Some(token(&sender)),
+            inventory.clone()
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, current) = timeout(Duration::from_secs(2), poll)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["peers"][0]["device"]["id"], id(&sender));
+    assert_eq!(current["peers"][0]["services"]["ports"], inventory);
+    assert!(
+        map(&app, &unrelated).await["peers"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        request(&app, "PUT", endpoint, Some(token(&sender)), inventory)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(map(&app, &receiver).await["revision"], current["revision"]);
+    assert_eq!(
+        request(&app, "PUT", endpoint, Some(token(&sender)), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(map(&app, &receiver).await["peers"][0]["services"].is_null());
+}
+
+#[tokio::test]
 async fn bootstrap_admin_is_persistent_and_has_no_access_to_foreign_devices() {
     let fixture = Fixture::new();
     let coordinator = fixture.open().await;

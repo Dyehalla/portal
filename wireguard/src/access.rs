@@ -1,5 +1,5 @@
 //! Optional device-local TCP ACL. Manual WireGuard devices do not enable it.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,6 +16,17 @@ pub struct PeerAccess {
     pub addresses: Vec<IpAddr>,
     pub incoming_tcp: Vec<u16>,
     pub outgoing_tcp: Vec<u16>,
+    pub outgoing_services: BTreeMap<u16, Instant>,
+}
+
+impl PeerAccess {
+    fn allows_outgoing(&self, port: u16, now: Instant) -> bool {
+        self.outgoing_tcp.contains(&port)
+            || self
+                .outgoing_services
+                .get(&port)
+                .is_some_and(|until| *until > now)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,7 +56,8 @@ impl AccessControl {
         apply: impl FnOnce(bool) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut state = self.0.lock().map_err(|_| "access control is unavailable")?;
-        let expired = state.deadline.is_none_or(|d| d <= Instant::now());
+        let now = Instant::now();
+        let expired = state.deadline.is_none_or(|d| d <= now);
         let changed = state.rules != rules || expired;
         // Errors leave all traffic blocked. Never restore old grants after a partial apply.
         state.deadline = None;
@@ -65,7 +77,7 @@ impl AccessControl {
                             && if flow.inbound {
                                 peer.incoming_tcp.contains(&key.local_port)
                             } else {
-                                peer.outgoing_tcp.contains(&key.remote_port)
+                                peer.allows_outgoing(key.remote_port, now)
                             }
                     })
             });
@@ -129,10 +141,11 @@ impl AccessGuard<'_> {
         {
             return false;
         }
+        let now = Instant::now();
         let permitted = if inbound {
             peer.incoming_tcp.contains(&local_port)
         } else {
-            peer.outgoing_tcp.contains(&remote_port)
+            peer.allows_outgoing(remote_port, now)
         };
         let flow_key = FlowKey {
             peer: key,
@@ -141,7 +154,6 @@ impl AccessGuard<'_> {
             local_port,
             remote_port,
         };
-        let now = Instant::now();
         // Prune before admission; bounded even under a flood of distinct SYNs.
         if self.0.next_prune.is_none_or(|d| d <= now) {
             self.0.flows.retain(|_, f| f.deadline > now);
@@ -389,6 +401,7 @@ mod tests {
                     addresses: vec!["10.77.0.2".parse().unwrap(), "fd00::2".parse().unwrap()],
                     incoming_tcp: vec![],
                     outgoing_tcp: vec![443],
+                    outgoing_services: BTreeMap::new(),
                 },
             )]),
         }
@@ -415,6 +428,31 @@ mod tests {
             assert!(guard.packet_allowed([1; 32], false, &packet(false, 0x14, 101, 201, ipv6)));
             assert!(!guard.packet_allowed([1; 32], true, &packet(true, 0x18, 201, 101, ipv6)));
         }
+    }
+
+    #[test]
+    fn expired_service_grants_cannot_open_tcp_flows() {
+        let key = [1; 32];
+        let acl = AccessControl::default();
+        let now = Instant::now();
+        let mut rules = rules();
+        let peer = rules.peers.get_mut(&key).unwrap();
+        peer.outgoing_tcp.clear();
+        peer.outgoing_services.insert(443, now);
+        acl.update(rules.clone(), now + Duration::from_secs(30), |_| Ok(()))
+            .unwrap();
+        let syn = packet(false, 0x02, 100, 0, false);
+        assert!(!acl.lock().packet_allowed(key, false, &syn));
+
+        rules
+            .peers
+            .get_mut(&key)
+            .unwrap()
+            .outgoing_services
+            .insert(443, now + Duration::from_secs(15));
+        acl.update(rules, now + Duration::from_secs(30), |_| Ok(()))
+            .unwrap();
+        assert!(acl.lock().packet_allowed(key, false, &syn));
     }
 
     #[test]

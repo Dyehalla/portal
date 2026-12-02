@@ -16,7 +16,7 @@ button, input, select { font: inherit; color: inherit; }
 button, a, input, select, summary { -webkit-tap-highlight-color: transparent; }
 button, a { touch-action: manipulation; }
 button, summary { cursor: pointer; }
-button:disabled { cursor: default; opacity: .55; }
+button:disabled, label.button:has(input:disabled) { cursor: default; opacity: .55; }
 a { color: inherit; text-decoration: none; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
   outline: 2px solid #547cba;

@@ -231,20 +231,23 @@
               <form id="terminal-form" class="terminal-toolbar">
                 <label>Устройство<select id="terminal-device" required><option value="">Выберите устройство</option></select></label>
                 <label>Пользователь<input id="terminal-user" value="portal" maxlength="32" autocomplete="off" /></label>
-                <button class="button primary" id="terminal-open" type="submit">Открыть сессию</button>
+                <button class="button primary" id="terminal-open" type="submit" disabled>Открыть сессию</button>
                 <button class="button secondary" id="terminal-close" type="button" disabled>Закрыть</button>
               </form>
-              <p id="terminal-status" class="scope-note" role="status">Выберите устройство с разрешённым терминальным доступом.</p>
+              <p id="terminal-status" class="scope-note" role="status">Выберите устройство с доступным терминалом.</p>
               <div id="terminal-screen" class="terminal-screen" tabindex="0" aria-label="Удалённый терминал"></div>
             </div>
           </section>
           <section id="files" class="page" aria-labelledby="files-title" hidden>
-            <div class="page-heading"><div><h1 id="files-title">File Explorer</h1><p class="subtitle">Файлы передаются через прямой путь Portal при отдельном разрешении.</p></div></div>
+            <div class="page-heading">
+              <div><h1 id="files-title">File Explorer</h1><p class="subtitle">Файлы передаются через прямой путь Portal при отдельном разрешении.</p></div>
+              <button id="files-settings-open" class="button secondary" type="button" aria-haspopup="dialog" hidden>Папка обмена</button>
+            </div>
             <div class="diagnostic-card">
-              <div class="terminal-toolbar"><label>Устройство<select id="files-device" required><option value="">Выберите устройство</option></select></label><button class="button secondary" id="files-up" type="button">Вверх</button><button class="button secondary" id="files-refresh" type="button">Обновить</button></div>
-              <p id="files-status" class="scope-note" role="status">Выберите устройство с разрешённым доступом к файлам.</p>
+              <div class="terminal-toolbar"><label>Устройство<select id="files-device" required><option value="">Выберите устройство</option></select></label><button class="button secondary" id="files-up" type="button" disabled>Вверх</button><button class="button secondary" id="files-refresh" type="button" disabled>Обновить</button></div>
+              <p id="files-status" class="scope-note" role="status">Выберите устройство с доступным файловым сервисом.</p>
               <nav id="files-breadcrumbs" class="scope-note" aria-label="Путь каталога"></nav>
-              <div class="setup-tabs"><label class="button secondary" for="files-upload">Загрузить файл<input id="files-upload" type="file" hidden /></label><button id="files-mkdir" class="button secondary" type="button">Новый каталог</button></div>
+              <div class="setup-tabs"><label class="button secondary" for="files-upload">Загрузить файл<input id="files-upload" type="file" hidden disabled /></label><button id="files-mkdir" class="button secondary" type="button" disabled>Новый каталог</button></div>
               <div id="files-list" class="device-list" role="table" aria-label="Файлы и каталоги"></div>
             </div>
           </section>
@@ -285,6 +288,20 @@
         </main>
       </div>
 
+      <dialog id="files-settings-dialog" aria-labelledby="files-settings-title">
+        <div class="dialog-heading">
+          <h2 id="files-settings-title">Папка обмена на этом устройстве</h2>
+          <button id="files-settings-close" class="icon-button" type="button" aria-label="Закрыть">×</button>
+        </div>
+        <form id="files-settings-form">
+          <label for="files-root" class="rule-field">Абсолютный путь
+            <input id="files-root" type="text" autocomplete="off" spellcheck="false" autofocus required />
+          </label>
+          <p class="scope-note">Укажите существующую папку. Её содержимое будет доступно устройствам с разрешением на обмен файлами.</p>
+          <p id="files-settings-error" class="form-error" role="alert" hidden></p>
+          <button id="files-settings-save" class="button primary" type="submit">Сохранить</button>
+        </form>
+      </dialog>
       <dialog id="details-dialog" aria-labelledby="details-title">
         <div class="dialog-heading">
           <h2 id="details-title">Параметры устройства</h2>

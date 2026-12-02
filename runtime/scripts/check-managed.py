@@ -77,13 +77,32 @@ def echo(address, port=8080, connection=None):
     return connection
 
 
-def check_remote_files(client, device_id):
+def check_remote_services(client, device_id, port, shared):
     base = "http://127.0.0.1:51821/api/v1"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     headers = {"Authorization": "Bearer " + Path(client["api_token_file"]).read_text().strip()}
     snapshot = urllib.request.Request(f"{base}/snapshot", headers=headers)
-    with opener.open(snapshot, timeout=5) as response:
-        assert json.load(response)["files"] is None
+    def device_snapshot():
+        with opener.open(snapshot, timeout=5) as response:
+            return json.load(response)
+
+    def files_port():
+        peers = device_snapshot()["peers"]
+        return next(peer["services"].get("files") for peer in peers if peer["device_id"] == device_id)
+
+    assert device_snapshot()["files"] is None
+    wait_for(lambda: files_port() == port, "remote file service announcement")
+    terminal = urllib.request.Request(
+        f"{base}/terminal/session",
+        data=json.dumps({"device_id": device_id}).encode(),
+        headers={**headers, "Content-Type": "application/json"},
+    )
+    try:
+        opener.open(terminal, timeout=5)
+    except urllib.error.HTTPError as error:
+        assert error.code == 503
+    else:
+        raise AssertionError("an offline terminal issued a session ticket")
 
     url = f"{base}/files/{device_id}/"
     listing = urllib.request.Request(url, headers=dict(headers, Depth="1"), method="PROPFIND")
@@ -91,6 +110,22 @@ def check_remote_files(client, device_id):
         assert response.status == 207
         assert b"/shared.txt" in response.read()
     download = urllib.request.Request(url + "shared.txt", headers=headers)
+    with opener.open(download, timeout=35) as response:
+        assert response.read() == b"Portal WebDAV\n"
+
+    stopped = shared.with_name("shared-offline")
+    shared.rename(stopped)
+    try:
+        wait_for(lambda: files_port() is None, "file service withdrawal")
+        try:
+            opener.open(listing, timeout=5)
+        except urllib.error.HTTPError as error:
+            assert error.code == 503
+        else:
+            raise AssertionError("an offline file service could still be opened")
+    finally:
+        stopped.rename(shared)
+    wait_for(lambda: files_port() == port, "file service announcement after recovery")
     with opener.open(download, timeout=35) as response:
         assert response.read() == b"Portal WebDAV\n"
 
@@ -218,7 +253,7 @@ def main(directory):
             shared = state / "shared"
             shared.mkdir(mode=0o700)
             (shared / "shared.txt").write_text("Portal WebDAV\n")
-            config["files"] = {"enabled": True, "root_dir": str(shared)}
+            config["files"] = {"enabled": True, "root_dir": str(shared), "listen_port": 32223}
             if nat:
                 config["coordinator"]["endpoints"] = []
 
@@ -230,7 +265,7 @@ def main(directory):
     b["_namespace"] = namespace
     identity_a = json.loads(Path(a["coordinator"]["credential_file"]).read_text())["device"]
     identity_b = json.loads(Path(b["coordinator"]["credential_file"]).read_text())["device"]
-    grant = {identity_a["public_key"]: {"tcp": [8080], "files": True}}
+    grant = {identity_a["public_key"]: {"tcp": [8080], "files": True, "terminal": True}}
     write_json(Path(b["coordinator"]["policy_file"]), grant)
 
     if nat:
@@ -292,8 +327,8 @@ else:
 """
     assert run("python3", "-c", reverse_probe, identity_a["ipv4"], prefix=namespace) == "denied"
     print("PASS: P2P request/ACK, IPv4/IPv6 TCP, denied neighboring port and denied reverse access for the same owner", flush=True)
-    check_remote_files(a, identity_b["id"])
-    print("PASS: WebDAV listing and download through an agent with its own file service disabled", flush=True)
+    check_remote_services(a, identity_b["id"], b["files"]["listen_port"], Path(b["files"]["root_dir"]))
+    print("PASS: stopped terminal is rejected; WebDAV uses its advertised port and access follows service health", flush=True)
     try:
         command(a, "peer_remove", public_key=identity_b["public_key"])
     except subprocess.CalledProcessError:

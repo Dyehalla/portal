@@ -349,6 +349,11 @@ impl CoordinatorClient {
         .await
     }
 
+    pub async fn publish_services(&self, services: &ServicePorts) -> Result<(), ClientError> {
+        self.request(Method::PUT, "/api/v1/device/services", Some(services))
+            .await
+    }
+
     pub async fn publish_policy(
         &self,
         request: &PublishPolicy,

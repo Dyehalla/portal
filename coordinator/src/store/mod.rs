@@ -7,6 +7,7 @@ use crate::{
 use ipnet::{Ipv4Net, Ipv6Net};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
+    collections::HashMap,
     fs::File,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +32,7 @@ const DEVICE_COLUMNS: &str = "id,owner_user_id,name,public_key,ipv4,ipv6,endpoin
 
 pub(crate) struct Store {
     connection: Connection,
+    services: HashMap<String, ServiceAdvertisement>,
     ipv4: Ipv4Net,
     ipv6: Ipv6Net,
     _directory_lock: File,
@@ -82,6 +84,7 @@ impl Store {
         schema::initialize(&mut db, config, admin)?;
         Ok(Self {
             connection: db,
+            services: HashMap::new(),
             ipv4: config.ipv4_network,
             ipv6: config.ipv6_network,
             _directory_lock: directory_lock,

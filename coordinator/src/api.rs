@@ -141,6 +141,7 @@ impl Coordinator {
             .route("/api/v1/device/policy-ack", post(ack_policy))
             .route("/api/v1/device", get(own_device))
             .route("/api/v1/device/endpoints", put(update_endpoints))
+            .route("/api/v1/device/services", put(publish_services))
             .route("/api/v1/device/policy", put(publish_policy))
             .route("/api/v1/network-map", get(network_map))
             .route(
@@ -429,6 +430,17 @@ struct MapQuery {
     after: Option<u64>,
     generation: Option<String>,
     wait_seconds: Option<u64>,
+}
+
+async fn publish_services(
+    State(state): State<ApiState>,
+    Auth(credential): Auth,
+    Json(services): Json<ServicePorts>,
+) -> Result<Json<()>> {
+    state
+        .call(move |store| store.publish_services(credential, services))
+        .await?;
+    Ok(Json(()))
 }
 
 async fn network_map(
