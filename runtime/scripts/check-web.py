@@ -179,6 +179,10 @@ class Browser:
             time.sleep(.05)
         print('PASS:', label, flush=True)
 
+    def open_page(self, page):
+        self.js(f"document.querySelector('.nav-link[data-page={page}]:not([hidden])').click()")
+        self.wait(f"location.hash === '#{page}' && !document.getElementById('{page}').hidden", f'open {page}')
+
 
 def run(browser, base):
     browser.call('WebDriver:Navigate', {'url': base})
@@ -187,18 +191,23 @@ def run(browser, base):
     browser.wait("!document.getElementById('auth-error').hidden && !document.getElementById('sign-in').disabled", 'invalid token rejected')
     browser.call('WebDriver:Navigate', {'url': base + '/#token=' + TOKEN})
     browser.wait("!document.getElementById('app').hidden && location.hash === ''", 'token link login and fragment removal')
+    browser.wait("document.querySelectorAll('.nav-link:not([hidden])').length === 6 && document.getElementById('network-title').textContent === 'Сеть и аккаунт' && document.getElementById('network-subtitle').hidden", 'a previously connected network opens with all tabs')
+    browser.call('WebDriver:Navigate', {'url': base + '/?bookmark=1#files'})
+    browser.wait("!document.getElementById('app').hidden && !document.getElementById('files').hidden && location.hash === '#files' && location.search === '?bookmark=1'", 'opening a bookmark restores the files tab for a connected network')
+    browser.open_page('terminal')
     browser.wait("document.getElementById('connection-status').textContent.includes('не подтверждён') && !document.getElementById('connect').disabled", 'endpoint does not imply a direct connection')
     browser.wait("document.getElementById('device-count').textContent === '3' && !document.querySelector('#app img')", 'merged page counts current device and peers without duplicates and escapes names')
-    browser.js("location.hash='map'")
+    browser.open_page('map')
     browser.wait("document.getElementById('current-device').textContent.includes('Это устройство') && document.getElementById('device-list').textContent.includes('Чужое') && document.querySelectorAll('#map-list .x6-edge').length === 3 && !document.querySelector('#map-list .x6-edge-label')", 'ownership, local identity and arrows without port labels')
     Path('/tmp/portal-integrated-map.png').write_bytes(base64.b64decode(browser.call('WebDriver:TakeScreenshot', {'full': True})['value']))
-    browser.js("location.hash='devices';document.querySelector('#device-list [data-device=\"'+'c'.repeat(64)+'\"]').click()")
+    browser.open_page('devices')
+    browser.js("document.querySelector('#device-list [data-device=\"'+'c'.repeat(64)+'\"]').click()")
     browser.wait("!document.querySelector('#devices .connection-card') && document.getElementById('details-dialog').contains(document.getElementById('connection-card')) && document.getElementById('details-dialog').open && document.getElementById('peer-detail-list').textContent.includes('443') && document.getElementById('peer-detail-list').textContent.includes('25 с')", 'real permissions, traffic and keepalive')
     browser.js("document.getElementById('close-details').click();document.getElementById('connect').click()")
     browser.wait("document.getElementById('connect').disabled", 'pending request disables duplicate submission')
     browser.wait("document.getElementById('connection-status').textContent.includes('Прямой') && !document.getElementById('connect').disabled", 'verified command refreshes runtime state')
     assert len(state['commands']) == 1
-    browser.js("location.hash='devices';const q=document.getElementById('peer-search');q.value='10.20.0.3';q.dispatchEvent(new Event('input'))")
+    browser.js("const q=document.getElementById('peer-search');q.value='10.20.0.3';q.dispatchEvent(new Event('input'))")
     browser.wait("!document.getElementById('devices').hidden && document.querySelectorAll('#device-list .device-row').length === 1", 'device search')
     browser.js("document.querySelector('#device-list .device-row').click()")
     browser.wait("document.getElementById('connect').hidden && document.getElementById('connection-caption').textContent.includes('входящие')", 'incoming-only peer cannot initiate P2P')
@@ -231,7 +240,7 @@ def run(browser, base):
         peer['incoming_tcp'] = peer['outgoing_tcp'] = None
         peer['device_id'] = peer['name'] = None
     browser.js("document.getElementById('refresh').click()")
-    browser.wait("document.getElementById('connect').hidden && document.getElementById('workspace-mode').textContent.includes('Ручной')", 'manual WireGuard has no P2P action')
+    browser.wait("document.getElementById('connect').hidden && document.getElementById('workspace-mode').textContent.includes('Ручной') && location.hash === '#network' && !document.getElementById('network').hidden && document.querySelectorAll('.nav-link:not([hidden])').length === 1 && !document.querySelector('dialog[open]')", 'removing the managed network closes the other tabs and dialogs')
     state['data']['peers'] = []
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.getElementById('connection-card').hidden && document.getElementById('device-count').textContent === '1' && document.getElementById('current-device').textContent.includes('Это устройство')", 'current device remains visible when there are no remote peers')
@@ -242,10 +251,10 @@ def run(browser, base):
     for width in [360, 390, 768, 1024, 1440]:
         browser.call('WebDriver:SetWindowRect', {'width': width, 'height': 1000})
         for page in ['devices', 'map', 'network', 'diagnostics']:
-            browser.js(f"location.hash='{page}'")
+            browser.open_page(page)
             browser.wait(f"!document.getElementById('{page}').hidden && document.documentElement.scrollWidth <= window.innerWidth", f'no overflow: {page} at {width}px')
     browser.js("location.hash='overview'")
-    browser.wait("location.hash === '#devices' && !document.getElementById('devices').hidden && document.querySelectorAll('[data-page]').length === 4 && !document.getElementById('overview') && !document.getElementById('quick-grid')", 'legacy overview link opens the single devices page without duplicate navigation or list')
+    browser.wait("location.hash === '#devices' && !document.getElementById('devices').hidden", 'legacy overview link opens devices for a connected network')
     state['data']['peers'][0]['name'] = 'Домашний сервер'
     state['data']['peers'][0]['path'] = 'direct'
     browser.js("document.getElementById('refresh').click()")
@@ -276,23 +285,28 @@ def run_account(browser, base):
     state['data'] = copy.deepcopy(DATA)
     state['data'].update(mode='manual', network=None, peers=[], setup_available=True)
     browser.call('WebDriver:Navigate', {'url': base + '/#token=' + TOKEN})
-    browser.wait("!document.getElementById('network').hidden", 'first launch opens network connection')
+    browser.wait("!document.getElementById('app').hidden && !document.getElementById('network').hidden", 'first launch opens network connection')
+    network_only = "document.querySelectorAll('.nav-link:not([hidden])').length === 1 && document.querySelector('main > .page:not([hidden])').id === 'network'"
+    for page in ['devices', 'map', 'terminal', 'files', 'diagnostics', 'overview']:
+        browser.js(f"location.hash='{page}'")
+        browser.wait(f"location.hash === '#network' && {network_only}", f'#{page} is unavailable before connecting')
+    browser.call('WebDriver:Navigate', {'url': base + '/?bookmark=1#map'})
+    browser.wait(f"!document.getElementById('app').hidden && location.hash === '#network' && {network_only}", 'opening a bookmark before connecting redirects to network setup')
     browser.js("document.getElementById('coordinator').value='vpn.example.test:9443';document.getElementById('register-mode').click()")
     browser.wait("document.getElementById('coordinator').value === 'vpn.example.test:9443' && !document.getElementById('user-name-label').hidden && document.getElementById('user-token-label').hidden", 'registration keeps address and requests user name')
     browser.js("document.getElementById('user-name').value='Анна';document.getElementById('network-form').requestSubmit()")
     browser.wait("!document.getElementById('add-device-form').hidden && document.getElementById('device-name').value === 'device-auto' && document.getElementById('device-public-key').readOnly", 'agent supplies editable device name and read-only public key')
     browser.js("document.getElementById('device-name').value='Мой ноутбук';document.getElementById('add-device-form').requestSubmit()")
-    browser.wait("!document.getElementById('devices').hidden", 'device added and network applied')
-    browser.js("location.hash='terminal'")
-    browser.wait("document.querySelectorAll('#terminal-device option').length === 2 && document.querySelector('#terminal-device option[value=\\\"server\\\"]')", 'terminal device list shows granted target')
-    browser.js("location.hash='devices'")
+    browser.wait("!document.getElementById('network').hidden && document.getElementById('add-device-form').hidden && !document.getElementById('account-summary').hidden && document.getElementById('resume-network').hidden && document.querySelectorAll('.nav-link:not([hidden])').length === 6", 'after activating the network all tabs appear without reloading')
+    browser.wait("document.querySelector('#terminal-device option[value=server]:enabled') && document.querySelector('#terminal-device option[value=incoming]:disabled')", 'terminal device list only enables permitted targets')
+    browser.open_page('devices')
     # Reproduce a new account with only its current registered device.
     remote_peers = state['data']['peers']
     own_devices = state['account']['devices']
     state['data']['peers'] = []
     state['account']['devices'] = own_devices[:1]
     browser.js("document.getElementById('refresh').click()")
-    browser.wait("document.getElementById('device-count').textContent === '1' && document.querySelector('.nav-count').textContent === '1' && document.getElementById('current-device').textContent.includes('Мой ноутбук') && document.getElementById('current-device').textContent.includes('Это устройство') && !document.getElementById('connection-title').textContent.includes('Здесь будут')", 'first registered device appears on merged page and both counters')
+    browser.wait("document.getElementById('device-count').textContent === '1' && document.getElementById('current-device').textContent.includes('Мой ноутбук') && document.getElementById('current-device').textContent.includes('Это устройство') && !document.getElementById('connection-title').textContent.includes('Здесь будут')", 'first registered device appears on merged page and is counted')
     browser.wait("document.getElementById('connect').hidden && !document.getElementById('connection-card').classList.contains('connected')", 'current device does not imply a P2P connection to itself')
     browser.js("document.querySelector('#current-device button').click()")
     browser.wait("document.getElementById('details-dialog').open && !document.getElementById('owner-actions').hidden", 'current device opens management from the merged page')
@@ -302,7 +316,7 @@ def run_account(browser, base):
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.getElementById('device-list').textContent.includes('Без разрешений') && document.getElementById('map-list').textContent.replaceAll('\u00a0', ' ').includes('Без разрешений')", 'own isolated devices stay visible in registry and map')
     browser.wait("document.getElementById('device-count').textContent === '4' && document.getElementById('device-list').textContent.includes('Без разрешений') && document.querySelectorAll('#device-list [data-device=\"'+'b'.repeat(64)+'\"]').length === 0", 'own isolated device appears on merged page and current device is deduplicated')
-    browser.js("location.hash='devices';document.querySelector('#device-list [data-device=\"'+'e'.repeat(64)+'\"]').click()")
+    browser.js("document.querySelector('#device-list [data-device=\"'+'e'.repeat(64)+'\"]').click()")
     browser.wait("document.getElementById('details-dialog').open && !document.getElementById('owner-actions').hidden", 'own device offers management without network access')
     browser.js("document.getElementById('edit-permissions').click()")
     browser.wait("document.getElementById('policy-dialog').open && document.getElementById('policy-status').textContent.includes('Применено')", 'policy editor loads confirmed revision')
@@ -314,7 +328,7 @@ def run_account(browser, base):
     browser.js("window.policyButtonObserver.disconnect()")
     browser.js("document.getElementById('add-rule').click()")
     browser.wait("!document.getElementById('policy-form').checkValidity()", 'source must be selected before saving')
-    browser.wait("document.querySelectorAll('.service-checkbox').length === 1 && document.querySelector('.service-checkbox[data-terminal]')", 'policy editor keeps only terminal checkbox')
+    browser.wait("document.querySelector('.service-checkbox[data-terminal]') && document.querySelector('.service-checkbox[data-files]') && !document.querySelector('.service-checkbox[data-port]')", 'policy editor shows service toggles and leaves TCP ports to the text field')
     browser.wait("document.querySelector('.rule-source').tagName === 'SELECT' && !document.querySelector('.rule-source option[value=\"'+'e'.repeat(64)+'\"]') && document.querySelectorAll('.rule-source option[value=\"'+'b'.repeat(64)+'\"]').length === 1 && document.querySelector('.rule-source').textContent.includes('Мой ноутбук') && document.querySelector('.rule-source').textContent.includes('Только входящие')", 'source picker shows named devices, deduplicates current device and excludes target')
     browser.js("document.querySelector('.rule-source').value='b'.repeat(64);document.querySelector('.rule-source').dispatchEvent(new Event('change'));document.querySelector('.service-checkbox[data-terminal]').click();document.querySelector('.rule-ports').value='22, 443, 8080, 8080';document.querySelector('.rule-ports').dispatchEvent(new Event('input'))")
     browser.js("document.getElementById('refresh').click()")
@@ -333,10 +347,11 @@ def run_account(browser, base):
     browser.wait("!document.querySelector('#map-list .x6-edge path[stroke-dasharray=\"5 4\"]')", 'acknowledged permission has a solid arrow')
     browser.call('WebDriver:SetWindowRect', {'width':360,'height':1000})
     browser.wait("document.documentElement.scrollWidth <= window.innerWidth", 'policy editor fits narrow viewport')
-    browser.wait("getComputedStyle(document.querySelector('.service-option')).display === 'flex'", 'service checkboxes align with their labels on mobile')
+    browser.wait("getComputedStyle(document.querySelector('#policy-rules .service-option')).display === 'flex'", 'service checkboxes align with their labels on mobile')
     Path('/tmp/portal-permission-services.png').write_bytes(base64.b64decode(browser.call('WebDriver:TakeScreenshot', {'full': True})['value']))
     browser.wait("!document.getElementById('token-reminder') && !document.getElementById('app').textContent.includes('Сохраните токен входа') && !!document.getElementById('save-user-token')", 'token reminder removed while export remains available')
-    browser.js("document.getElementById('close-policy').click();document.getElementById('close-details').click();location.hash='map'")
+    browser.js("document.getElementById('close-policy').click();document.getElementById('close-details').click()")
+    browser.open_page('map')
     browser.wait("document.querySelector('#map-list [data-device=\"'+'b'.repeat(64)+'\"]').textContent.replaceAll('\u00a0', ' ').includes('Это устройство')", 'map keeps current isolated node')
     browser.js("document.querySelector('#map-list [data-device=\"'+'e'.repeat(64)+'\"]').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))")
     browser.wait("document.getElementById('details-dialog').open && document.getElementById('peer-detail-list').textContent.includes('Применено')", 'map opens device details and known policy state')

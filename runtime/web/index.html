@@ -101,7 +101,7 @@
 
     <div id="app" hidden>
       <aside class="sidebar">
-        <a href="#devices" class="brand" aria-label="Portal — главная">portal</a>
+        <a href="#network" class="brand" aria-label="Portal — главная">portal</a>
         <div class="workspace">
           <div>
             <strong id="workspace-name">Сеть Portal</strong
@@ -110,19 +110,12 @@
           <svg class="icon"><use href="#i-lock" /></svg>
         </div>
         <nav aria-label="Основная навигация">
-          <a href="#devices" data-page="devices" class="nav-link"
-            ><svg class="icon"><use href="#i-devices" /></svg>Устройства<span
-              class="nav-count"
-              >0</span
-            ></a
-          >
-          <a href="#network" data-page="network" class="nav-link"><svg class="icon"><use href="#i-server" /></svg>Сеть и аккаунт</a>
-          <a href="#map" data-page="map" class="nav-link"><svg class="icon"><use href="#i-lock" /></svg>Карта разрешений</a>
-          <a href="#terminal" class="nav-link"><svg class="icon"><use href="#i-laptop" /></svg>Терминал</a>
-          <a href="#files" class="nav-link"><svg class="icon"><use href="#i-server" /></svg>Файлы</a>
-          <a href="#diagnostics" data-page="diagnostics" class="nav-link"
-            ><svg class="icon"><use href="#i-pulse" /></svg>Диагностика</a
-          >
+          <a href="#devices" data-page="devices" class="nav-link" hidden><svg class="icon"><use href="#i-devices" /></svg>Устройства<span class="nav-count">0</span></a>
+          <a href="#network" data-page="network" class="nav-link active" aria-current="page"><svg class="icon"><use href="#i-server" /></svg>Сеть и аккаунт</a>
+          <a href="#map" data-page="map" class="nav-link" hidden><svg class="icon"><use href="#i-lock" /></svg>Карта разрешений</a>
+          <a href="#terminal" data-page="terminal" class="nav-link" hidden><svg class="icon"><use href="#i-laptop" /></svg>Терминал</a>
+          <a href="#files" data-page="files" class="nav-link" hidden><svg class="icon"><use href="#i-server" /></svg>Файлы</a>
+          <a href="#diagnostics" data-page="diagnostics" class="nav-link" hidden><svg class="icon"><use href="#i-pulse" /></svg>Диагностика</a>
         </nav>
         <div class="sidebar-bottom">
           <div class="local-device">
@@ -157,7 +150,7 @@
             role="status"
             hidden
           ></div>
-          <section id="devices" class="page" aria-labelledby="devices-title">
+          <section id="devices" class="page" aria-labelledby="devices-title" hidden>
             <div class="page-heading">
               <div>
                 <h1 id="devices-title">Устройства <span class="small-count" id="device-count">0</span></h1>
@@ -183,9 +176,9 @@
             <div id="device-list" class="device-list"></div>
           </section>
 
-          <section id="network" class="page" aria-labelledby="network-title" hidden>
+          <section id="network" class="page" aria-labelledby="network-title">
             <div class="page-heading"><div><h1 id="network-title">Подключиться к сети</h1>
-            <p class="subtitle">Войдите с токеном аккаунта или зарегистрируйтесь на своём координаторе.</p></div></div>
+            <p id="network-subtitle" class="subtitle">Войдите с токеном аккаунта или зарегистрируйтесь на своём координаторе.</p></div></div>
             <div class="diagnostic-card setup-card">
               <p id="network-error" class="form-error" role="alert" hidden></p>
               <form id="network-form">

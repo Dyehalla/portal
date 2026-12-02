@@ -17,6 +17,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, body::Bytes};
+use portal_net::policy::{DEFAULT_FILE_PORT, DEFAULT_TERMINAL_PORT};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -369,19 +370,13 @@ async fn proxy_files(
             "target device has no virtual address",
         );
     };
-    let Some(files) = snapshot.files else {
-        return api_plain(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "file service is disabled on this agent",
-        );
-    };
+    let port = snapshot.files.map_or(DEFAULT_FILE_PORT, |files| files.port);
     let host = match target {
         std::net::IpAddr::V4(value) => value.to_string(),
         std::net::IpAddr::V6(value) => format!("[{value}]"),
     };
     let target_url = format!(
-        "http://{host}:{}{}",
-        files.port,
+        "http://{host}:{port}{}",
         if path.starts_with('/') {
             path
         } else {
@@ -835,8 +830,7 @@ async fn create_terminal_session(
             port: snapshot
                 .terminal
                 .as_ref()
-                .map(|terminal| terminal.port)
-                .unwrap_or(2222),
+                .map_or(DEFAULT_TERMINAL_PORT, |terminal| terminal.port),
             user,
             expires_at: Instant::now()
                 + Duration::from_secs(crate::terminal::session::SESSION_TTL_SECONDS),

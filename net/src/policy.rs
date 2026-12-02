@@ -220,17 +220,14 @@ pub fn compile_with_services(
             incoming_tcp.push(port);
         }
         let mut outgoing_tcp = peer.outgoing.tcp.clone();
-        if let Some(port) = terminal_port
-            && peer.outgoing.terminal
-            && !outgoing_tcp.contains(&port)
-        {
-            outgoing_tcp.push(port);
+        // A client-only agent uses the default service ports for outgoing grants.
+        let outgoing_terminal_port = terminal_port.unwrap_or(DEFAULT_TERMINAL_PORT);
+        let outgoing_file_port = file_port.unwrap_or(DEFAULT_FILE_PORT);
+        if peer.outgoing.terminal && !outgoing_tcp.contains(&outgoing_terminal_port) {
+            outgoing_tcp.push(outgoing_terminal_port);
         }
-        if let Some(port) = file_port
-            && peer.outgoing.files
-            && !outgoing_tcp.contains(&port)
-        {
-            outgoing_tcp.push(port);
+        if peer.outgoing.files && !outgoing_tcp.contains(&outgoing_file_port) {
+            outgoing_tcp.push(outgoing_file_port);
         }
         rules.peers.insert(
             key,
@@ -473,6 +470,27 @@ mod tests {
         )]);
         let rules = compile_with_services(&map, &local, own, None, Some(2222), Some(2223)).unwrap();
         assert_eq!(rules.peers[&remote].incoming_tcp, [2223]);
+    }
+
+    #[test]
+    fn client_only_device_can_use_granted_remote_services() {
+        let mut map = map();
+        let own = public_key(&map.device.public_key).unwrap();
+        let remote = public_key(&map.peers[0].device.public_key).unwrap();
+        let local = &map.policy.permissions;
+        let outgoing = &mut map.peers[0].outgoing;
+        outgoing.terminal = true;
+        outgoing.files = true;
+
+        let rules = compile_with_services(&map, local, own, None, None, None).unwrap();
+        assert_eq!(
+            rules.peers[&remote].outgoing_tcp,
+            [DEFAULT_TERMINAL_PORT, DEFAULT_FILE_PORT]
+        );
+        assert_eq!(rules.peers[&remote].incoming_tcp, [443]);
+
+        let rules = compile_with_services(&map, local, own, None, Some(2224), Some(2225)).unwrap();
+        assert_eq!(rules.peers[&remote].outgoing_tcp, [2224, 2225]);
     }
 
     #[test]

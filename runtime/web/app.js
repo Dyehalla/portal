@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const number = new Intl.NumberFormat("ru-RU");
 const tokenStorageKey = "portal.local-api-token";
+const pageLinks = [...document.querySelectorAll(".nav-link[data-page]")];
 let token = "";
 let session = 0;
 let snapshot = null;
@@ -167,6 +168,7 @@ function signOut(message = "") {
   $("peer-search").value = "";
 
   $("app").hidden = true;
+  navigate();
   $("auth-view").hidden = false;
   $("sign-in").disabled = false;
   $("select-token").disabled = false;
@@ -355,7 +357,6 @@ async function signIn(candidate) {
     scheduleRefresh();
     document.querySelector(".nav-link.active").focus();
     loadAccount(current);
-    if (data.setup_available && !data.network) location.hash = "network";
     if (!remembered)
       toast(
         "Браузер запретил сохранение токена. После обновления потребуется войти снова.",
@@ -566,23 +567,41 @@ function ports(value) {
       : "Нет доступа";
 }
 function navigate() {
+  const connected = !!snapshot?.network;
   const route = location.hash.slice(1);
-  if (route === "overview") history.replaceState(null, "", "#devices");
-  const page = ["devices", "map", "network", "diagnostics", "terminal", "files"].includes(route)
-    ? route
-    : "devices";
-  for (const name of ["devices", "map", "network", "diagnostics", "terminal", "files"])
-    $(name).hidden = name !== page;
-  document.querySelectorAll("[data-page], a[href='#terminal'], a[href='#files']").forEach((link) => {
-    const active = (link.dataset.page || link.getAttribute("href")?.slice(1)) === page;
+  const requested = route === "overview" ? "devices" : route;
+  const page = connected && pageLinks.some(link => link.dataset.page === requested)
+    ? requested
+    : "network";
+  if (snapshot && route && route !== page) history.replaceState(null, "", "#" + page);
+
+  for (const link of pageLinks) {
+    const name = link.dataset.page;
+    const active = name === page;
+    link.hidden = !connected && name !== "network";
+    $(name).hidden = !active;
     link.classList.toggle("active", active);
     if (active) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
-  });
-  permissionMap.reveal();
+  }
+  if (page === "map") permissionMap.reveal();
 }
 function render(data) {
+  const hadNetwork = !!snapshot?.network;
+  const connected = !!data.network;
+  const updateNavigation = !snapshot || hadNetwork !== connected;
   snapshot = data;
+  if (updateNavigation) {
+    navigate();
+    $("network-title").textContent = connected ? "Сеть и аккаунт" : "Подключиться к сети";
+    $("network-subtitle").hidden = connected;
+  }
+  if (hadNetwork && !connected) {
+    $("bulk-dialog").close();
+    $("policy-dialog").close();
+    $("details-dialog").close();
+    closeTerminal();
+  }
   $("registration-key").value = data.interface.public_key;
   stale = false;
   receivedAt = performance.now();
@@ -1182,7 +1201,7 @@ $("network-form").addEventListener("submit", async event => {
     if (current !== session) return;
     account = data; accountStale = !!data.error; $("user-token").value = ""; renderAccount(); renderPeers(); renderTerminalDevices(); renderFileDevices();
     if (data.error) throw new Error(data.error);
-    if (!data.needs_device) { await api("account/activate", {name: data.device_name}); if (current === session) { await refresh(); location.hash = "devices"; } }
+    if (!data.needs_device) { await api("account/activate", {name: data.device_name}); if (current === session) await refresh(); }
     else $("device-name").focus();
   } catch (error) { if (current === session) showError($("network-error"), error.message); }
   finally { if (current === session) { accountBusy = false; $("network-submit").disabled = false; } }
@@ -1192,7 +1211,7 @@ async function activateNetwork(event) {
   accountBusy = true; const current = session;
   $("add-device-submit").disabled = true; $("resume-network").disabled = true;
   showError($("device-error"), "");
-  try { await api("account/activate", {name: $("device-name").value || account.device_name}); if (current === session) { $("add-device-form").hidden = true; await refresh(); location.hash = "devices"; } }
+  try { await api("account/activate", {name: $("device-name").value || account.device_name}); if (current === session) { $("add-device-form").hidden = true; await refresh(); } }
   catch (error) { if (current === session) { showError($("device-error"), error.message); showError($("network-error"), error.message); } }
   finally { if (current === session) { accountBusy = false; $("add-device-submit").disabled = false; $("resume-network").disabled = false; loadAccount(); } }
 }
@@ -1500,5 +1519,4 @@ $("request-access-form").addEventListener("submit", async event => {
   finally { if (current === session) $("request-access-submit").disabled = false; }
 });
 
-navigate();
 restoreSession();

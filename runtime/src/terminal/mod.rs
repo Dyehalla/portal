@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -69,7 +69,12 @@ impl TerminalSupervisor {
             return Ok(());
         }
         self.prepare_config(addresses)?;
-        let check = Command::new("sshd")
+        // OpenSSH requires an absolute executable path when starting the daemon.
+        let sshd = ["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd", "/bin/sshd"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .ok_or("sshd is unavailable: system executable not found")?;
+        let check = Command::new(sshd)
             .args(["-t", "-f"])
             .arg(&self.config_file)
             .output()
@@ -80,7 +85,7 @@ impl TerminalSupervisor {
                 String::from_utf8_lossy(&check.stderr).trim()
             ));
         }
-        let child = Command::new("sshd")
+        let child = Command::new(sshd)
             .args(["-D", "-e", "-f"])
             .arg(&self.config_file)
             .stdin(Stdio::null())

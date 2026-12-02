@@ -77,6 +77,24 @@ def echo(address, port=8080, connection=None):
     return connection
 
 
+def check_remote_files(client, device_id):
+    base = "http://127.0.0.1:51821/api/v1"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {"Authorization": "Bearer " + Path(client["api_token_file"]).read_text().strip()}
+    snapshot = urllib.request.Request(f"{base}/snapshot", headers=headers)
+    with opener.open(snapshot, timeout=5) as response:
+        assert json.load(response)["files"] is None
+
+    url = f"{base}/files/{device_id}/"
+    listing = urllib.request.Request(url, headers=dict(headers, Depth="1"), method="PROPFIND")
+    with opener.open(listing, timeout=35) as response:
+        assert response.status == 207
+        assert b"/shared.txt" in response.read()
+    download = urllib.request.Request(url + "shared.txt", headers=headers)
+    with opener.open(download, timeout=35) as response:
+        assert response.read() == b"Portal WebDAV\n"
+
+
 def denied(address, port=8080, connection=None):
     try:
         c = echo(address, port, connection)
@@ -196,8 +214,13 @@ def main(directory):
         run(BIN / "portal", "keygen", "--private-key-file", state / "device.key")
         write_json(state / "policy.json", {})
         config = {"tun_name": "portal0", "private_key_file": str(state / "device.key"), "listen": "0.0.0.0:51820", "workers": 2, "api_token_file": str(state / "api.token"), "coordinator": {"url": "https://192.0.2.1:8443", "device_name": name, "credential_file": str(state / "device.json"), "policy_file": str(state / "policy.json"), "map_file": str(state / "map.json"), "ca_file": str(directory / "tls.pem"), "endpoints": [endpoint]}}
-        if nat and name == "b":
-            config["coordinator"]["endpoints"] = []
+        if name == "b":
+            shared = state / "shared"
+            shared.mkdir(mode=0o700)
+            (shared / "shared.txt").write_text("Portal WebDAV\n")
+            config["files"] = {"enabled": True, "root_dir": str(shared)}
+            if nat:
+                config["coordinator"]["endpoints"] = []
 
         write_json(state / "runtime.json", config)
         run(BIN / "portal", "enroll", "--config", state / "runtime.json", "--user-token-file", owner_token)
@@ -207,7 +230,7 @@ def main(directory):
     b["_namespace"] = namespace
     identity_a = json.loads(Path(a["coordinator"]["credential_file"]).read_text())["device"]
     identity_b = json.loads(Path(b["coordinator"]["credential_file"]).read_text())["device"]
-    grant = {identity_a["public_key"]: {"tcp": [8080]}}
+    grant = {identity_a["public_key"]: {"tcp": [8080], "files": True}}
     write_json(Path(b["coordinator"]["policy_file"]), grant)
 
     if nat:
@@ -269,6 +292,8 @@ else:
 """
     assert run("python3", "-c", reverse_probe, identity_a["ipv4"], prefix=namespace) == "denied"
     print("PASS: P2P request/ACK, IPv4/IPv6 TCP, denied neighboring port and denied reverse access for the same owner", flush=True)
+    check_remote_files(a, identity_b["id"])
+    print("PASS: WebDAV listing and download through an agent with its own file service disabled", flush=True)
     try:
         command(a, "peer_remove", public_key=identity_b["public_key"])
     except subprocess.CalledProcessError:
