@@ -1,0 +1,44 @@
+use std::path::PathBuf;
+
+/// SSH terminal service configuration. The service is supervised by Portal and
+/// binds only to the virtual addresses assigned by the coordinator.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalConfig {
+    pub enabled: bool,
+    pub listen_port: u16,
+    pub user: String,
+    pub authorized_keys_file: PathBuf,
+    pub host_key_dir: PathBuf,
+    pub max_sessions: u16,
+    pub idle_timeout_seconds: u32,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_port: 2222,
+            user: "portal".into(),
+            authorized_keys_file: "/etc/portal/authorized_keys".into(),
+            host_key_dir: "/etc/portal/ssh".into(),
+            max_sessions: 8,
+            idle_timeout_seconds: 900,
+        }
+    }
+}
+
+impl TerminalConfig {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.listen_port == 0
+            || self.max_sessions == 0
+            || self.max_sessions > 256
+            || self.idle_timeout_seconds == 0
+            || self.user.trim().is_empty()
+            || self.user.chars().any(char::is_control)
+        {
+            return Err("invalid terminal configuration".into());
+        }
+        Ok(())
+    }
+}

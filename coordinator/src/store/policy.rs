@@ -29,36 +29,8 @@ impl Store {
         if request.base_revision != current.revision {
             return Err(Error::conflict("policy revision mismatch"));
         }
-        if request.permissions.len() > 256 {
-            return Err(Error::bad_request(
-                "at most 256 peer permission entries are allowed",
-            ));
-        }
-        let mut permissions = Permissions::new();
-        for (source_key, mut allowed) in request.permissions {
-            let source_key = public_key(&source_key)?;
-            if source_key == device.public_key {
-                return Err(Error::bad_request(
-                    "a device cannot grant peer access to itself",
-                ));
-            }
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM devices WHERE public_key=? AND revoked=0)",
-                [&source_key],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                return Err(Error::bad_request(
-                    "permissions reference an unknown or revoked peer key",
-                ));
-            }
-            allowed.tcp = validate::tcp_ports(allowed.tcp)?;
-            if permissions.insert(source_key, allowed).is_some() {
-                return Err(Error::bad_request("duplicate peer key after normalization"));
-            }
-        }
-        permissions
-            .retain(|_, allowed| !allowed.tcp.is_empty() || allowed.terminal || allowed.files);
+        let permissions =
+            validate_permissions(&tx, &device, request.permissions, PolicyWriter::Agent)?;
         let mut result = current;
         if result.permissions != permissions {
             tx.execute(
@@ -114,15 +86,7 @@ impl Store {
     }
     pub fn owner_policy(&self, credential: Credential, id: &str) -> Result<DesiredPolicy> {
         owned_device(&self.connection, credential, id)?;
-        if let Some(policy) = desired(&self.connection, id)? {
-            return Ok(policy);
-        }
-        let policy = policy(&self.connection, id)?;
-        Ok(DesiredPolicy {
-            revision: policy.revision,
-            applied_revision: policy.revision,
-            permissions: policy.permissions,
-        })
+        owner_policy(&self.connection, id)
     }
     pub fn save_owner_policy(
         &mut self,
@@ -194,44 +158,11 @@ pub(super) fn write_owner_policy(
     request: PublishPolicy,
 ) -> Result<DesiredPolicy> {
     let id = &target.id;
-    let current = match desired(tx, id)? {
-        Some(p) => p,
-        None => {
-            let p = policy(tx, id)?;
-            DesiredPolicy {
-                revision: p.revision,
-                applied_revision: p.revision,
-                permissions: p.permissions,
-            }
-        }
-    };
+    let current = owner_policy(tx, id)?;
     if request.base_revision != current.revision {
         return Err(Error::conflict("policy revision mismatch"));
     }
-    if request.permissions.len() > 256 {
-        return Err(Error::bad_request("at most 256 peer entries"));
-    }
-    let mut permissions = Permissions::new();
-    for (key, mut allowed) in request.permissions {
-        let key = public_key(&key)?;
-        if key == target.public_key {
-            return Err(Error::bad_request("cannot grant access to itself"));
-        }
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM devices WHERE public_key=? AND revoked=0)",
-            [&key],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Err(Error::bad_request("unknown or revoked source device"));
-        }
-        allowed.tcp = validate::tcp_ports(allowed.tcp)?;
-        if (!allowed.tcp.is_empty() || allowed.terminal || allowed.files)
-            && permissions.insert(key, allowed).is_some()
-        {
-            return Err(Error::bad_request("duplicate source"));
-        }
-    }
+    let permissions = validate_permissions(tx, target, request.permissions, PolicyWriter::Owner)?;
     let revision = current.revision + 1;
     tx.execute("INSERT INTO desired_policies(device_id,revision,permissions,applied_revision) VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET revision=excluded.revision,permissions=excluded.permissions", params![id,i64::try_from(revision).map_err(|_| Error::internal())?,serde_json::to_string(&permissions).map_err(|_| Error::internal())?,i64::try_from(current.applied_revision).map_err(|_| Error::internal())?])?;
     bump(tx)?;
@@ -240,4 +171,73 @@ pub(super) fn write_owner_policy(
         permissions,
         applied_revision: current.applied_revision,
     })
+}
+
+pub(super) fn owner_policy(db: &Connection, id: &str) -> Result<DesiredPolicy> {
+    if let Some(policy) = desired(db, id)? {
+        return Ok(policy);
+    }
+    let applied = policy(db, id)?;
+    Ok(DesiredPolicy {
+        revision: applied.revision,
+        applied_revision: applied.revision,
+        permissions: applied.permissions,
+    })
+}
+
+enum PolicyWriter {
+    Agent,
+    Owner,
+}
+
+fn validate_permissions(
+    db: &Connection,
+    target: &Device,
+    submitted: Permissions,
+    writer: PolicyWriter,
+) -> Result<Permissions> {
+    let (limit, own_key, unknown, duplicate) = match writer {
+        PolicyWriter::Agent => (
+            "at most 256 peer permission entries are allowed",
+            "a device cannot grant peer access to itself",
+            "permissions reference an unknown or revoked peer key",
+            "duplicate peer key after normalization",
+        ),
+        PolicyWriter::Owner => (
+            "at most 256 peer entries",
+            "cannot grant access to itself",
+            "unknown or revoked source device",
+            "duplicate source",
+        ),
+    };
+    if submitted.len() > 256 {
+        return Err(Error::bad_request(limit));
+    }
+    let mut permissions = Permissions::new();
+    for (key, mut allowed) in submitted {
+        let key = public_key(&key)?;
+        if key == target.public_key {
+            return Err(Error::bad_request(own_key));
+        }
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE public_key=? AND revoked=0)",
+            [&key],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(Error::bad_request(unknown));
+        }
+        allowed.tcp = validate::tcp_ports(allowed.tcp)?;
+        portal_net::validate::validate_service_ids(allowed.services.iter().map(String::as_str))
+            .map_err(Error::bad_request)?;
+        // Agent publication also checks duplicates among empty entries.
+        if matches!(writer, PolicyWriter::Owner) && allowed.is_empty() {
+            continue;
+        }
+        if permissions.insert(key, allowed).is_some() {
+            return Err(Error::bad_request(duplicate));
+        }
+    }
+    permissions.retain(|_, allowed| !allowed.is_empty());
+    Ok(permissions)
 }

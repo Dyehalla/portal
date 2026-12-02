@@ -1,8 +1,10 @@
+import { terminalScreen as terminalScreenModule } from "./terminal.js";
+import { filesScreen as filesScreenModule } from "./files.js";
+
 const $ = (id) => document.getElementById(id);
 const number = new Intl.NumberFormat("ru-RU");
 const tokenStorageKey = "portal.local-api-token";
 const pageLinks = [...document.querySelectorAll(".nav-link[data-page]")];
-const serviceNames = new Map([["terminal", "Удалённый терминал"], ["files", "File Explorer"]]);
 let token = "";
 let session = 0;
 let snapshot = null;
@@ -21,11 +23,6 @@ let ownerBusy = false;
 let bulkPlan = null;
 let bulkBusy = false;
 let bulkRefreshing = false;
-let terminalSocket = null;
-let terminalInstance = null;
-let terminalOpening = false;
-let filePath = [];
-let fileListing = null;
 const knownPolicies = new Map();
 const connectErrors = new Map();
 let receivedAt = 0;
@@ -101,6 +98,8 @@ function signOut(message = "") {
   token = "";
   accessSignature = ""; seenAccessRequests.clear();
   $("access-notifications").hidden = true; $("access-request-list").replaceChildren();
+  $("request-services").replaceChildren();
+  delete $("request-services").dataset.device;
   $("request-access-form").hidden = true; $("request-ports").value = ""; $("request-access-submit").disabled = false;
   try {
     sessionStorage.removeItem(tokenStorageKey);
@@ -157,11 +156,7 @@ function signOut(message = "") {
   clearTimeout(pollTimer);
   for (const request of requests) request.abort();
   connecting.clear();
-  closeTerminal();
-  resetFiles();
-  $("files-settings-dialog").close();
-  $("files-settings-open").disabled = false;
-  $("files-root").value = "";
+  for (const screen of serviceScreens) screen.reset();
   refreshing = false;
   accountBusy = false;
   $("network-submit").disabled = false;
@@ -181,25 +176,17 @@ function signOut(message = "") {
   showError($("auth-error"), message);
 }
 
-function terminalStatus(message, error = false) {
-  $("terminal-status").textContent = message;
-  $("terminal-status").classList.toggle("error", error);
-}
 function serviceDataAvailable() {
   return snapshot?.healthy && !stale && !expired();
 }
-function serviceUnavailableReason(peer, id) {
-  if (peer[id] !== true) return "нет разрешения";
-  if (!serviceDataAvailable() || !peer.services?.[id]) return "сервис недоступен";
-  return "";
-}
 function renderServiceDevices() {
   const peers = networkDevices().filter((peer) => peer.device_id && !peer.local);
-  for (const id of ["terminal", "files"]) {
-    const select = $(`${id}-device`);
+  for (const screen of serviceScreens) {
+    const select = $(`${screen.id}-device`);
     const current = select.value;
     const options = peers.map((peer) => {
-      const reason = serviceUnavailableReason(peer, id);
+      const reason = !peer.outgoing_services?.includes(screen.id) ? "нет разрешения"
+        : !serviceDataAvailable() || !peer.services?.[screen.id] ? "сервис недоступен" : "";
       const option = new Option(reason ? `${nameOf(peer)} · ${reason}` : nameOf(peer), peer.device_id);
       option.disabled = !!reason;
       return option;
@@ -208,164 +195,9 @@ function renderServiceDevices() {
     if (options.some((option) => option.value === current && !option.disabled)) {
       select.value = current;
     } else if (current) {
-      if (id === "files") {
-        resetFiles();
-        fileStatus("Файловый сервис недоступен", true);
-      } else if (!terminalSocket) {
-        terminalStatus("Терминал недоступен", true);
-      }
+      screen.unavailable();
     }
-  }
-  updateServiceControls();
-}
-function updateServiceControls() {
-  $("terminal-open").disabled =
-    !!terminalSocket || terminalOpening || !serviceDataAvailable() || !$("terminal-device").value;
-  const filesUnavailable = !serviceDataAvailable() || !$("files-device").value;
-  for (const id of ["files-refresh", "files-upload", "files-mkdir"]) $(id).disabled = filesUnavailable;
-  $("files-up").disabled = filesUnavailable || !filePath.length;
-}
-function resetFiles() {
-  fileListing?.abort();
-  fileListing = null;
-  filePath = [];
-  $("files-list").replaceChildren();
-  $("files-breadcrumbs").replaceChildren();
-}
-function fileStatus(message, error = false) {
-  $("files-status").textContent = message;
-  $("files-status").classList.toggle("error", error);
-}
-function fileUrl(device, path = filePath) {
-  const encoded = path.map((part) => encodeURIComponent(part)).join("/");
-  return `/api/v1/files/${encodeURIComponent(device)}/${encoded}`;
-}
-async function filesRequest(method, path = filePath, body = undefined, headers = {}, signal) {
-  const device = $("files-device").value;
-  if (!device || !serviceDataAvailable()) throw new Error("Файловый сервис недоступен");
-  const response = await fetch(fileUrl(device, path), {
-    method,
-    headers: { Authorization: `Bearer ${token}`, ...headers },
-    body,
-    cache: "no-store",
-    credentials: "omit",
-    signal,
-  });
-  if (!response.ok && response.status !== 207) {
-    const text = await response.text().catch(() => "");
-    throw new Error(text || `Ошибка File Explorer: HTTP ${response.status}`);
-  }
-  return response;
-}
-function renderFileBreadcrumbs() {
-  const target = $("files-breadcrumbs");
-  target.replaceChildren();
-  const root = document.createElement("button"); root.className = "text-link plain-button"; root.textContent = "/"; root.onclick = () => { filePath = []; loadFiles(); }; target.append(root);
-  filePath.forEach((part, index) => { target.append(document.createTextNode(" / ")); const button = document.createElement("button"); button.className = "text-link plain-button"; button.textContent = part; button.onclick = () => { filePath = filePath.slice(0, index + 1); loadFiles(); }; target.append(button); });
-}
-async function loadFiles() {
-  const device = $("files-device").value;
-  if (!device || !serviceDataAvailable()) return;
-  fileListing?.abort();
-  const listing = new AbortController();
-  fileListing = listing;
-  fileStatus("Получаем каталог…");
-  renderFileBreadcrumbs();
-  updateServiceControls();
-  try {
-    // Без заголовка Depth сервер трактует PROPFIND как Depth: 0 и отдаёт
-    // только сам каталог — список файлов оставался пустым.
-    const response = await filesRequest("PROPFIND", filePath, undefined, { Depth: "1" }, listing.signal);
-    const xml = new DOMParser().parseFromString(await response.text(), "application/xml");
-    if (fileListing !== listing) return;
-    if (xml.querySelector("parsererror")) throw new Error("Некорректный ответ WebDAV");
-    const rows = [...xml.getElementsByTagNameNS("DAV:", "response")].map((item) => {
-      const href = item.getElementsByTagNameNS("DAV:", "href")[0]?.textContent || "";
-      const name = decodeURIComponent(href.replace(/\/$/, "").split("/").pop() || "");
-      const directory = !!item.getElementsByTagNameNS("DAV:", "collection")[0];
-      return { name, directory };
-    }).filter((item, index) => index > 0 && item.name).sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, "ru"));
-    const list = $("files-list"); list.replaceChildren();
-    for (const item of rows) {
-      const row = document.createElement("div"); row.className = "device-row"; row.setAttribute("role", "row");
-      const name = document.createElement("button"); name.className = "text-link plain-button"; name.textContent = `${item.directory ? "📁" : "📄"} ${item.name}`;
-      if (item.directory) name.onclick = () => { filePath.push(item.name); loadFiles(); };
-      else name.onclick = async () => { const download = await filesRequest("GET", [...filePath, item.name]); const blob = await download.blob(); const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = item.name; link.click(); URL.revokeObjectURL(link.href); };
-      row.append(name);
-      if (item.directory) { const open = document.createElement("span"); open.className = "muted"; open.textContent = "Каталог"; row.append(open); }
-      const actions = document.createElement("span"); actions.className = "row-actions";
-      const rename = document.createElement("button"); rename.className = "text-link plain-button"; rename.textContent = "Переименовать"; rename.onclick = async () => { const next = window.prompt("Новое имя", item.name); if (!next || next === item.name || /[\\/]/.test(next)) return; try { await filesRequest("MOVE", [...filePath, item.name], undefined, { Destination: `/${[...filePath, next].map(encodeURIComponent).join("/")}` }); loadFiles(); } catch (error) { fileStatus(error.message, true); } };
-      const remove = document.createElement("button"); remove.className = "text-link plain-button"; remove.textContent = "Удалить"; remove.onclick = async () => { if (!window.confirm(`Удалить «${item.name}»?`)) return; try { await filesRequest("DELETE", [...filePath, item.name]); loadFiles(); } catch (error) { fileStatus(error.message, true); } };
-      actions.append(rename, remove); row.append(actions);
-      list.append(row);
-    }
-    fileStatus(`${rows.length} объектов`);
-  } catch (error) {
-    if (fileListing === listing) fileStatus(error.message, true);
-  } finally {
-    if (fileListing === listing) fileListing = null;
-  }
-}
-function closeTerminal() {
-  if (terminalSocket) {
-    if (terminalSocket.readyState === WebSocket.OPEN) terminalSocket.send(JSON.stringify({ type: "close" }));
-    terminalSocket.close();
-    terminalSocket = null;
-  }
-  if ($("terminal-close")) $("terminal-close").disabled = true;
-  updateServiceControls();
-}
-async function openTerminal(event) {
-  event.preventDefault();
-  if (!serviceDataAvailable() || terminalSocket || terminalOpening) return;
-  const deviceId = $("terminal-device").value;
-  const user = $("terminal-user").value.trim() || "portal";
-  if (!deviceId) return;
-  const openingSession = session;
-  terminalOpening = true;
-  updateServiceControls();
-  terminalStatus("Проверяем разрешение и прямой путь…");
-  try {
-    if (!terminalInstance) {
-      terminalInstance = new window.Terminal({ convertEol: true, cursorBlink: true });
-      terminalInstance.open($("terminal-screen"));
-      terminalInstance.onResize(({ cols, rows }) => {
-        if (terminalSocket?.readyState === WebSocket.OPEN)
-          terminalSocket.send(JSON.stringify({ type: "resize", cols, rows }));
-      });
-    }
-    terminalInstance.clear();
-    const data = await api("terminal/session", { device_id: deviceId, user });
-    if (openingSession !== session || $("terminal-device").value !== deviceId) return;
-    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(`${protocol}//${location.host}/api/v1/terminal/ws`);
-    terminalSocket = socket;
-    socket.binaryType = "arraybuffer";
-    socket.onopen = () => {
-      socket.send(JSON.stringify({ type: "open", ticket: data.ticket, cols: terminalInstance.cols, rows: terminalInstance.rows }));
-      terminalStatus("Подключение…");
-      $("terminal-close").disabled = false;
-      terminalInstance.focus();
-    };
-    socket.onmessage = (event) => {
-      if (typeof event.data === "string") {
-        try {
-          const message = JSON.parse(event.data);
-          if (message.type === "status") terminalStatus(message.status === "connected" ? "Подключено" : message.status);
-          else if (message.type === "stderr") terminalInstance.write(message.data);
-          else if (message.type === "exit") { terminalStatus(`Сессия завершена (код ${message.status})`); closeTerminal(); }
-          else if (message.type === "error") { terminalStatus(message.message, true); closeTerminal(); }
-        } catch { terminalInstance.write(event.data); }
-      } else terminalInstance.write(new Uint8Array(event.data));
-    };
-    socket.onclose = () => { if (terminalSocket === socket) { terminalSocket = null; $("terminal-close").disabled = true; updateServiceControls(); terminalStatus("Сессия закрыта"); } };
-    socket.onerror = () => terminalStatus("WebSocket терминала недоступен", true);
-    terminalInstance.onData((data) => { if (socket.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data)); });
-  } catch (error) {
-    if (openingSession === session) terminalStatus(error.message, true);
-  } finally {
-    terminalOpening = false;
-    updateServiceControls();
+    screen.updateControls();
   }
 }
 
@@ -563,12 +395,15 @@ function expired() {
     (!snapshot.network.lease_active || leaseRemaining() === 0)
   );
 }
+function hasOutgoingAccess(peer) {
+  return !!(peer?.outgoing_tcp?.length || peer?.outgoing_services?.length);
+}
 function canConnect(peer) {
   return !!(
     peer &&
     snapshot?.mode === "managed" &&
     peer.device_id &&
-    (peer.outgoing_tcp?.length || peer.files === true) &&
+    hasOutgoingAccess(peer) &&
     snapshot.healthy &&
     !expired() &&
     !stale
@@ -615,9 +450,8 @@ function ports(value) {
 function navigate() {
   const connected = !!snapshot?.network;
   const route = location.hash.slice(1);
-  const requested = route === "overview" ? "devices" : route;
-  const page = connected && pageLinks.some(link => link.dataset.page === requested)
-    ? requested
+  const page = connected && pageLinks.some(link => link.dataset.page === route)
+    ? route
     : "network";
   if (snapshot && route && route !== page) history.replaceState(null, "", "#" + page);
 
@@ -637,7 +471,7 @@ function render(data) {
   const connected = !!data.network;
   const updateNavigation = !snapshot || hadNetwork !== connected;
   snapshot = data;
-  $("files-settings-open").hidden = !data.files?.enabled;
+  for (const screen of serviceScreens) screen.render?.(data);
   if (updateNavigation) {
     navigate();
     $("network-title").textContent = connected ? "Сеть и аккаунт" : "Подключиться к сети";
@@ -647,14 +481,14 @@ function render(data) {
     $("bulk-dialog").close();
     $("policy-dialog").close();
     $("details-dialog").close();
-    closeTerminal();
+    terminalScreen.reset();
   }
   $("registration-key").value = data.interface.public_key;
   stale = false;
   receivedAt = performance.now();
   if (!selectedPeer())
     selectedKey =
-      data.peers.find((peer) => peer.device_id && (peer.outgoing_tcp?.length || peer.files === true))
+      data.peers.find((peer) => peer.device_id && hasOutgoingAccess(peer))
         ?.public_key ||
       data.peers[0]?.public_key ||
       null;
@@ -752,12 +586,12 @@ function renderConnection() {
           ? "Согласовываем P2P-путь и ждём проверенного ответа WireGuard."
           : !managed
             ? "Пиры настроены вручную. Соединениями управляет WireGuard."
-            : !(peer.outgoing_tcp?.length || peer.files === true)
-              ? peer.incoming_tcp?.length
-                ? "Разрешены только входящие TCP-соединения."
-                : "Для этого устройства нет разрешённого исходящего TCP-доступа."
+            : !hasOutgoingAccess(peer)
+              ? (peer.incoming_tcp?.length || peer.incoming_services?.length)
+                ? "Разрешены только входящие соединения."
+                : "Для этого устройства нет разрешённого исходящего доступа."
               : direct
-                ? "Локальный агент подтвердил прямой путь. Доступны только разрешённые TCP-порты."
+                ? "Локальный агент подтвердил прямой путь. Доступны разрешённые порты и работающие сервисы."
                 : "Запрос будет отправлен от этого устройства. Получатель ответит автоматически при действующем разрешении.";
   if (stale) caption = "Агент не отвечает. Показаны последние полученные данные.";
   else if (expired()) caption = "Срок карты сети истёк. Дождитесь обновления карты координатором.";
@@ -771,9 +605,9 @@ function renderConnection() {
   $("connection-caption").textContent = caption;
   $("connection-card").hidden = !peer || !!peer.local || !!peer.registryOnly;
   $("connect").hidden =
-    !peer || !managed || !peer.device_id || !(peer.outgoing_tcp?.length || peer.files === true);
+    !peer || !managed || !peer.device_id || !hasOutgoingAccess(peer);
   $("connect").disabled = !canConnect(peer) || !!pending;
-  $("grant-access").hidden = !peer?.owned || !account?.user || !!peer.outgoing_tcp?.length || peer.files === true || peer.public_key === snapshot.interface.public_key;
+  $("grant-access").hidden = !peer?.owned || !account?.user || hasOutgoingAccess(peer) || peer.public_key === snapshot.interface.public_key;
   $("connect").replaceChildren(
     icon("power"),
     element(
@@ -920,7 +754,20 @@ function renderPeerDetails() {
   }
   $("details-title").textContent = nameOf(peer);
   $("owner-actions").hidden = !account?.user || !peer.owned;
-  $("request-access-form").hidden = !account?.user || peer.owned !== false || !snapshot?.network?.device_id;
+  const form = $("request-access-form");
+  form.hidden = !account?.user || peer.owned !== false || !snapshot?.network?.device_id;
+  if (!form.hidden) {
+    const options = $("request-services");
+    const sameDevice = options.dataset.device === peer.device_id;
+    const available = [...serviceOptions(peer)];
+    if (!sameDevice || options.dataset.services !== available.join(",")) {
+      const checked = sameDevice ? checkedServices(options) : [];
+      options.dataset.device = peer.device_id;
+      options.dataset.services = available.join(",");
+      options.replaceChildren(element("legend", "", "Сервисы"), ...available.map(id => serviceCheckbox(id, checked.includes(id))));
+      if (!sameDevice) $("request-ports").value = "";
+    }
+  }
   showError($("request-access-error"), "");
   $("copy-peer-addresses").disabled = !peer.allowed_ips.length;
   if (document.activeElement !== $("rename-name")) $("rename-name").value ||= nameOf(peer);
@@ -935,6 +782,7 @@ function renderPeerDetails() {
     ["Адреса Portal", peer.allowed_ips.join(", ") || "Не назначены"],
     ["UDP endpoint", peer.endpoint || "Не задан"],
     ["Исходящий TCP-доступ", ports(peer.outgoing_tcp)],
+    ["Разрешённые сервисы", (peer.outgoing_services || []).map(serviceName).join(", ") || "Нет"],
     ["Входящий TCP-доступ", ports(peer.incoming_tcp)],
     [
       "Отправлено",
@@ -1019,74 +867,6 @@ $("connect").addEventListener("click", async () => {
   }
 });
 
-$("terminal-form").addEventListener("submit", openTerminal);
-$("terminal-device").addEventListener("change", updateServiceControls);
-$("terminal-close").addEventListener("click", () => {
-  closeTerminal();
-  terminalStatus("Сессия закрыта");
-});
-$("files-settings-open").addEventListener("click", async () => {
-  const current = session;
-  const button = $("files-settings-open");
-  button.disabled = true;
-  try {
-    const settings = await api("local-files");
-    if (current !== session) return;
-    $("files-root").value = settings.root_dir;
-    $("files-root").readOnly = false;
-    $("files-settings-save").disabled = false;
-    $("files-settings-close").disabled = false;
-    showError($("files-settings-error"), "");
-    $("files-settings-dialog").showModal();
-  } catch (error) {
-    if (current === session) toast(error.message, true);
-  } finally {
-    if (current === session) button.disabled = false;
-  }
-});
-$("files-settings-close").addEventListener("click", () => $("files-settings-dialog").close());
-$("files-settings-dialog").addEventListener("cancel", (event) => {
-  if ($("files-settings-save").disabled) event.preventDefault();
-});
-$("files-settings-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const save = $("files-settings-save");
-  if (save.disabled) return;
-  const input = $("files-root");
-  const close = $("files-settings-close");
-  const current = session;
-  save.disabled = close.disabled = input.readOnly = true;
-  showError($("files-settings-error"), "");
-  try {
-    await api("local-files", { root_dir: input.value });
-    if (current !== session) return;
-    $("files-settings-dialog").close();
-    toast("Папка обмена сохранена");
-  } catch (error) {
-    if (current === session) showError($("files-settings-error"), error.message);
-  } finally {
-    if (current === session) save.disabled = close.disabled = input.readOnly = false;
-  }
-});
-$("files-device").addEventListener("change", () => {
-  resetFiles();
-  updateServiceControls();
-  if ($("files-device").value) loadFiles();
-  else fileStatus("Выберите устройство с доступным файловым сервисом.");
-});
-$("files-refresh").addEventListener("click", () => loadFiles());
-$("files-up").addEventListener("click", () => { if (filePath.length) { filePath.pop(); loadFiles(); } });
-$("files-upload").addEventListener("change", async (event) => {
-  const file = event.target.files?.[0]; if (!file || !$("files-device").value) return;
-  try { fileStatus(`Загрузка ${file.name}…`); await filesRequest("PUT", [...filePath, file.name], file, { "Content-Type": "application/octet-stream" }); fileStatus("Файл загружен"); loadFiles(); }
-  catch (error) { fileStatus(error.message, true); }
-  finally { event.target.value = ""; }
-});
-$("files-mkdir").addEventListener("click", async () => {
-  const name = window.prompt("Имя каталога"); if (!name || /[\\/]/.test(name)) return;
-  try { await filesRequest("MKCOL", [...filePath, name]); loadFiles(); } catch (error) { fileStatus(error.message, true); }
-});
-
 $("copy-key").addEventListener("click", async () => {
   if (!snapshot) return;
   try {
@@ -1137,8 +917,8 @@ function accessLabel(peer) {
   if (peer.outgoing_tcp == null) return "Разрешения Portal не используются";
   const parts = [];
   if (peer.outgoing_tcp.length) parts.push(`Это устройство → ${nameOf(peer)} · TCP ${ports(peer.outgoing_tcp)}`);
-  if (peer.files === true) parts.push(`Это устройство → ${nameOf(peer)} · File Explorer`);
-  if (peer.incoming_tcp?.length) parts.push(`${nameOf(peer)} → Это устройство · TCP ${ports(peer.incoming_tcp)}`);
+  for (const id of peer.outgoing_services || []) parts.push(`Это устройство → ${nameOf(peer)} · ${serviceName(id)}`);
+  if (peer.incoming_tcp?.length || peer.incoming_services?.length) parts.push(`${nameOf(peer)} → Это устройство · ${permissionLabel({tcp: peer.incoming_tcp || [], services: peer.incoming_services})}`);
   return parts.join("; ") || "Доступа от текущего устройства нет";
 }
 function isOwnDevice(device) {
@@ -1147,14 +927,15 @@ function isOwnDevice(device) {
 function registryPeer(device) {
   return { public_key: device.public_key, device_id: device.id, name: device.name, owned: isOwnDevice(device), registryOnly: true, allowed_ips: [device.ipv4, device.ipv6], incoming_tcp: [], outgoing_tcp: [], path: "unknown" };
 }
+function openDeviceDetails(key) {
+  selectedKey = key;
+  $("rename-name").value = nameOf(selectedPeer());
+  renderConnection();
+  renderPeerDetails();
+  $("details-dialog").showModal();
+}
 const permissionMap = new window.PortalMap($("map-list"), {
-  onDevice(key) {
-    selectedKey = key;
-    $("rename-name").value = nameOf(selectedPeer());
-    renderConnection();
-    renderPeerDetails();
-    $("details-dialog").showModal();
-  },
+  onDevice: openDeviceDetails,
   onPermission: openMapPermission,
 });
 $("map-zoom-in").addEventListener("click", () => permissionMap.zoom(.1));
@@ -1163,7 +944,7 @@ $("map-fit").addEventListener("click", () => permissionMap.fit());
 $("map-list").addEventListener("keydown", event => {
   if (!["Enter", " "].includes(event.key)) return;
   const node = event.target.closest('[data-device]');
-  if (node) { event.preventDefault(); selectedKey = node.dataset.device; renderConnection(); renderPeerDetails(); $("details-dialog").showModal(); }
+  if (node) { event.preventDefault(); openDeviceDetails(node.dataset.device); }
 });
 async function openMapPermission(source, target) {
   const peer = networkDevices().find(device => device.public_key === target);
@@ -1183,17 +964,19 @@ function renderMap() {
   const devices = networkDevices();
   const local = snapshot.interface.public_key;
   const edges = new Map();
-  const add = (source, target, tcp, pending = false) => { if (tcp?.length) edges.set(source + ':' + target, {source, target, tcp, pending}); };
+  const add = (source, target, {tcp = [], services = []}, pending = false) => {
+    if (tcp.length || services.length) edges.set(source + ":" + target, {source, target, tcp, services, pending});
+  };
   for (const peer of snapshot.peers) {
-    add(local, peer.public_key, peer.outgoing_tcp);
-    add(peer.public_key, local, peer.incoming_tcp, snapshot.network.policy_pending);
+    add(local, peer.public_key, {tcp: peer.outgoing_tcp || [], services: peer.outgoing_services || []});
+    add(peer.public_key, local, {tcp: peer.incoming_tcp || [], services: peer.incoming_services || []}, snapshot.network.policy_pending);
   }
   // Desired policies replace the applied incoming edges of each owned target.
   for (const device of devices) {
     const policy = knownPolicies.get(device.device_id);
     if (!policy) continue;
     for (const [id, edge] of edges) if (edge.target === device.public_key) edges.delete(id);
-    for (const [source, permission] of Object.entries(policy.permissions)) add(source, device.public_key, permission.tcp, policy.applied_revision !== policy.revision);
+    for (const [source, permission] of Object.entries(policy.permissions)) add(source, device.public_key, permission, policy.applied_revision !== policy.revision);
   }
   permissionMap.update({
     scope: snapshot.network.network_id,
@@ -1344,7 +1127,29 @@ $("copy-peer-key").addEventListener("click", async () => {
 function policyState(policy) {
   return policy.applied_revision === policy.revision ? `Применено · ревизия ${policy.revision}` : `Сохранено, ожидает устройства · ревизия ${policy.revision}. Подтверждена ревизия ${policy.applied_revision}. Старый доступ ограничен сроком ранее выданной карты.`;
 }
-const permissionServices = [...serviceNames].map(([id, name]) => ({[id]: true, name}));
+function serviceName(id) {
+  return serviceNames.get(id) || id;
+}
+function serviceOptions(target, granted = []) {
+  const announced = target?.public_key === snapshot?.interface.public_key ? snapshot?.services : target?.services;
+  return new Set([...serviceNames.keys(), ...Object.keys(announced || {}), ...granted]);
+}
+function serviceCheckbox(id, checked = false) {
+  const label = element("label", "service-option");
+  const checkbox = element("input", "service-checkbox");
+  checkbox.type = "checkbox";
+  checkbox.dataset.service = id;
+  checkbox.checked = checked;
+  label.append(checkbox, element("span", "", serviceName(id)));
+  return label;
+}
+function checkedServices(form) {
+  return [...form.querySelectorAll(".service-checkbox:checked")].map(input => input.dataset.service).sort();
+}
+function permissionLabel(permission) {
+  const parts = permission.tcp.length ? [`TCP ${ports(permission.tcp)}`] : [];
+  return parts.concat((permission.services || []).map(serviceName)).join(" · ") || "Нет доступа";
+}
 function permissionSources() {
   const devices = new Map();
   for (const peer of [...(snapshot?.peers || []), ...(account?.devices || []).map(registryPeer), ...(snapshot ? [currentDevice()] : [])]) {
@@ -1352,11 +1157,11 @@ function permissionSources() {
   }
   return [...devices.values()].sort((a, b) => nameOf(a).localeCompare(nameOf(b), "ru"));
 }
-function rulePorts(row) {
-  return [...row.querySelectorAll('.service-checkbox:checked[data-port]')].map(input => input.dataset.port)
-    .concat(row.querySelector('.rule-ports').value.trim()).filter(Boolean).join(", ");
+function readRule(row) {
+  const {key, tcp} = parseRule(row.querySelector(".rule-source").value, row.querySelector(".rule-ports").value);
+  return {key, permission: {tcp, services: checkedServices(row)}};
 }
-function addRule(key = "", tcp = [], terminal = false, files = false) {
+function addRule(key = "", {tcp = [], services: granted = []} = {}) {
   const row = element("div", "policy-rule setup-card");
   const sourceLabel = element("label", "rule-field", "Кому разрешить доступ");
   const source = element("select", "rule-source");
@@ -1378,34 +1183,23 @@ function addRule(key = "", tcp = [], terminal = false, files = false) {
   sourceLabel.append(source);
   const services = element("fieldset", "service-options");
   services.append(element("legend", "", "Что разрешить"));
-  for (const service of permissionServices) {
-    const label = element("label", "service-option");
-    const checkbox = element("input", "service-checkbox");
-    checkbox.type = "checkbox";
-    if (service.terminal) {
-      checkbox.dataset.terminal = "true";
-      checkbox.checked = terminal;
-    } else if (service.files) {
-      checkbox.dataset.files = "true";
-      checkbox.checked = files;
-    } else {
-      checkbox.dataset.port = String(service.port);
-      checkbox.value = String(service.port);
-      checkbox.checked = tcp.includes(service.port);
-    }
-    checkbox.addEventListener("change", markPolicyDirty);
-    label.append(checkbox, element("span", "", service.name));
+  for (const id of serviceOptions(policyTarget, granted)) {
+    const label = serviceCheckbox(id, granted.includes(id));
+    label.firstChild.addEventListener("change", markPolicyDirty);
     services.append(label);
   }
   const extraLabel = element("label", "rule-field", "Другие TCP-порты");
   const portsInput = element("input", "rule-ports");
-  portsInput.value = tcp.filter(port => !permissionServices.some(service => service.port === port)).join(", ");
+  portsInput.value = tcp.join(", ");
   portsInput.placeholder = "Например: 3000, 8080";
   extraLabel.append(portsInput);
   const hint = element("p", "field-hint", "Выберите отдельные сервисы и укажите TCP-порты через запятую. Пустое правило не даёт доступа.");
   const actions = element("div", "rule-actions");
   const remove = element("button", "button secondary", "Убрать устройство"); remove.type = "button"; remove.addEventListener("click", () => { row.remove(); markPolicyDirty(); });
-  const spread = element("button", "button secondary", "Применить это разрешение ко всем моим устройствам"); spread.type = "button"; spread.addEventListener("click", () => prepareBulk(source.value, rulePorts(row), row.querySelector(".service-checkbox[data-terminal]")?.checked === true, row.querySelector(".service-checkbox[data-files]")?.checked === true));
+  const spread = element("button", "button secondary", "Применить это разрешение ко всем моим устройствам"); spread.type = "button"; spread.addEventListener("click", () => {
+    try { prepareBulk(readRule(row)); }
+    catch (error) { showError($("policy-error"), error.message); }
+  });
   actions.append(remove, spread);
   source.addEventListener("change", markPolicyDirty); portsInput.addEventListener("input", markPolicyDirty);
   row.append(sourceLabel, services, extraLabel, hint, actions); $("policy-rules").append(row);
@@ -1424,7 +1218,7 @@ async function loadPolicy(replace) {
     const data = await api("account/device", {operation:"policy", device_id:id});
     if (current !== session || policyTarget?.device_id !== id) return;
     knownPolicies.set(id, data); renderMap();
-    if (replace) { policyLoaded = true; policyRevision = data.revision; policyDirty = false; $("policy-rules").replaceChildren(); for (const [key, value] of Object.entries(data.permissions)) addRule(key, value.tcp, value.terminal === true, value.files === true); showError($("policy-error"), ""); }
+    if (replace) { policyLoaded = true; policyRevision = data.revision; policyDirty = false; $("policy-rules").replaceChildren(); for (const [key, value] of Object.entries(data.permissions)) addRule(key, value); showError($("policy-error"), ""); }
     updatePolicyStatus(data);
   } catch (error) { if (current === session) showError($("policy-error"), error.message); }
   finally { if (current === session) { policyBusy = false; $("save-policy").disabled = false; $("reload-policy").disabled = false; } }
@@ -1446,12 +1240,10 @@ $("policy-form").addEventListener("submit", async event => {
   try {
     const permissions = Object.create(null);
     for (const row of $("policy-rules").children) {
-      const {key, tcp} = parseRule(row.querySelector(".rule-source").value, rulePorts(row));
-      const terminal = row.querySelector(".service-checkbox[data-terminal]")?.checked === true;
-      const files = row.querySelector(".service-checkbox[data-files]")?.checked === true;
+      const {key, permission} = readRule(row);
       if (Object.hasOwn(permissions, key)) throw new Error("Устройство выбрано дважды.");
       if (key === policyTarget.public_key) throw new Error("Выберите другое устройство: доступ самому себе не требуется.");
-      permissions[key] = {tcp, ...(terminal ? {terminal: true} : {}), ...(files ? {files: true} : {})};
+      permissions[key] = permission;
     }
     policyBusy = true; $("save-policy").disabled = true; $("policy-status").textContent = "Сохраняем"; showError($("policy-error"), "");
     const data = await api("account/device", {operation:"save_policy", device_id:id, base_revision:policyRevision, permissions});
@@ -1478,24 +1270,21 @@ function renderBulk() {
     return row;
   }));
 }
-async function prepareBulk(source, rawPorts, terminal = false, files = false) {
+async function prepareBulk({key, permission}) {
   if (bulkBusy || !account?.user) return;
-  let rule;
-  try { rule = parseRule(source, rawPorts); }
-  catch (error) { showError($("policy-error"), error.message); return; }
   const current = session;
-  const plan = { ...rule, terminal, files, targets: account.devices.filter(device => isOwnDevice(device) && device.public_key !== rule.key).map(device => ({device, message: "Загружаем текущую ревизию…"})) };
+  const plan = {key, permission, targets: account.devices.filter(device => isOwnDevice(device) && device.public_key !== key).map(device => ({device, message: "Загружаем текущую ревизию…"})) };
   bulkPlan = plan; bulkBusy = true;
   $("confirm-bulk").disabled = true; $("close-bulk").disabled = true;
-  const serviceLabel = `${terminal ? " · terminal" : ""}${files ? " · files" : ""}`;
-  $("bulk-rule").textContent = `Источник: ${nameOf(account.devices.map(registryPeer).find(peer => peer.public_key === rule.key) || snapshot.peers.find(peer => peer.public_key === rule.key) || {public_key: rule.key})} → TCP ${ports(rule.tcp)}${serviceLabel}`;
+  const source = account.devices.map(registryPeer).find(peer => peer.public_key === key) || snapshot.peers.find(peer => peer.public_key === key) || {public_key: key};
+  $("bulk-rule").textContent = `Источник: ${nameOf(source)} → ${permissionLabel(permission)}`;
   showError($("bulk-error"), ""); renderBulk(); $("bulk-dialog").showModal();
   await Promise.all(plan.targets.map(async target => {
     try {
       const policy = await api("account/device", {operation: "policy", device_id: target.device.id});
       if (current !== session) return;
       target.policy = policy;
-      target.message = `Будет изменена ревизия ${policy.revision}. Текущие порты источника: ${ports(policy.permissions[rule.key]?.tcp || [])}.`;
+      target.message = `Будет изменена ревизия ${policy.revision}. Текущие права источника: ${permissionLabel(policy.permissions[key] || {tcp: []})}.`;
     } catch (error) { if (current === session) target.message = error.message + " Изменение не будет отправлено."; }
     if (current === session) renderBulk();
   }));
@@ -1511,8 +1300,7 @@ $("confirm-bulk").addEventListener("click", async () => {
   await Promise.all(plan.targets.filter(target => target.policy).map(async target => {
     target.message = "Сохраняем…"; renderBulk();
     try {
-      const permission = {tcp: plan.tcp, ...(plan.terminal ? {terminal: true} : {}), ...(plan.files ? {files: true} : {})};
-      const data = await api("account/device", {operation: "save_policy", device_id: target.device.id, base_revision: target.policy.revision, permissions: {...target.policy.permissions, [plan.key]: permission}});
+      const data = await api("account/device", {operation: "save_policy", device_id: target.device.id, base_revision: target.policy.revision, permissions: {...target.policy.permissions, [plan.key]: plan.permission}});
       if (current !== session) return;
       target.saved = true; target.savedRevision = data.revision; target.message = policyState(data); knownPolicies.set(target.device.id, data);
     } catch (error) {
@@ -1571,7 +1359,7 @@ function renderAccessRequests() {
     const row = element("article", "setup-card");
     const mine = request.target.owner_user_id === account?.user?.id;
     row.append(element("strong", "", `${request.requester_name}: ${request.source.name} → ${request.target.name}`));
-    row.append(element("p", "scope-note", `TCP ${ports(request.tcp)}${request.files ? " · File Explorer" : ""} · ${new Date(request.created_at * 1000).toLocaleString("ru-RU")}`));
+    row.append(element("p", "scope-note", `${permissionLabel(request.permission)} · ${new Date(request.created_at * 1000).toLocaleString("ru-RU")}`));
     const labels = {pending: mine ? "Ожидает вашего решения" : "Ожидает решения владельца", accepted: "Одобрено. Доступ появится после применения разрешения устройством.", declined: "Владелец отклонил запрос", expired: "Срок запроса истёк"};
     row.append(element("p", "", labels[request.status] || request.status));
     if (mine && request.status === "pending") {
@@ -1602,22 +1390,27 @@ $("request-access-form").addEventListener("submit", async event => {
   event.preventDefault();
   const peer = selectedPeer();
   if (peer?.owned !== false || !snapshot?.network?.device_id) return;
-  let tcp;
-  const files = $("request-files").checked;
+  let permission;
   try {
-    tcp = parseRule(snapshot.interface.public_key, $("request-ports").value).tcp;
-    if (!tcp.length && !files) throw new Error("Укажите TCP-порт или включите File Explorer");
+    const {tcp} = parseRule(snapshot.interface.public_key, $("request-ports").value);
+    permission = {tcp, services: checkedServices($("request-services"))};
+    if (!tcp.length && !permission.services.length) throw new Error("Укажите TCP-порт или выберите сервис");
   } catch (error) { showError($("request-access-error"), error.message); return; }
   const current = session;
   $("request-access-submit").disabled = true;
   showError($("request-access-error"), "");
   try {
-    await api("account/device", {operation: "request_access", source_device_id: snapshot.network.device_id, target_device_id: peer.device_id, tcp, files});
+    await api("account/device", {operation: "request_access", source_device_id: snapshot.network.device_id, target_device_id: peer.device_id, permission});
     if (current !== session) return;
     toast("Запрос отправлен владельцу устройства");
     await loadAccount();
   } catch (error) { if (current === session) showError($("request-access-error"), error.message); }
   finally { if (current === session) $("request-access-submit").disabled = false; }
 });
+
+const screenContext = {$, api, showError, toast, serviceDataAvailable, session: () => session, token: () => token};
+const terminalScreen = terminalScreenModule(screenContext);
+const serviceScreens = [terminalScreen, filesScreenModule(screenContext)];
+const serviceNames = new Map(serviceScreens.map(({id, name}) => [id, name]));
 
 restoreSession();

@@ -1,127 +1,34 @@
-use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 use axum::Json;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, body::Bytes};
-use portal_net::model::{FILE_SERVICE, TERMINAL_SERVICE};
-use rand::RngCore;
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
+use serde::Deserialize;
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+use crate::management::{CommandResponse, ManagementRequest};
 
 use crate::runtime::{Runtime, ServiceTargetError};
 
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
-struct ApiState {
-    agent: Option<Arc<crate::managed::Agent>>,
+pub(crate) struct ApiState {
     account: Arc<tokio::sync::Mutex<crate::web_account::Account>>,
-    runtime: Arc<Mutex<Runtime>>,
+    pub(crate) runtime: Arc<Mutex<Runtime>>,
     token: Arc<Zeroizing<String>>,
-    terminal_sessions: Arc<tokio::sync::Mutex<HashMap<String, TerminalTicket>>>,
-    active_terminal_sessions: Arc<AtomicUsize>,
-}
-
-struct TerminalTicket {
-    device_id: String,
-    target: SocketAddr,
-    user: String,
-    expires_at: Instant,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TerminalSessionRequest {
-    device_id: String,
-    #[serde(default)]
-    user: Option<String>,
-}
-
-#[derive(Serialize)]
-struct TerminalSessionResponse {
-    ticket: String,
-    expires_in_seconds: u64,
-    status: &'static str,
-}
-
-/// JSON operations accepted by the local management API.
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-pub(crate) enum ManagementRequest {
-    Connect {
-        peer_device_id: String,
-    },
-    PeerUpsert {
-        public_key: String,
-        #[serde(default)]
-        preshared_key: Option<SecretText>,
-        #[serde(default)]
-        endpoint: Option<SocketAddr>,
-        #[serde(default)]
-        keepalive_seconds: Option<u64>,
-        #[serde(default)]
-        allowed_ips: Vec<String>,
-    },
-    PeerRemove {
-        public_key: String,
-    },
-    EndpointSet {
-        public_key: String,
-        endpoint: SocketAddr,
-    },
-    EndpointClear {
-        public_key: String,
-    },
-    PeerStats {
-        public_key: String,
-    },
-    Status,
-    Health,
-    Stats,
-    List,
-    Shutdown,
-}
-
-/// String wrapper that clears a deserialized preshared key when it is dropped.
-#[derive(Deserialize)]
-#[serde(transparent)]
-pub(crate) struct SecretText(pub(crate) String);
-
-impl Drop for SecretText {
-    /// Erase the preshared key bytes from the request model.
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-/// JSON response returned for a successful or rejected management command.
-#[derive(Serialize)]
-struct CommandResponse {
-    message: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct LocalFileSettings {
-    root_dir: PathBuf,
+    pub(crate) terminal: Arc<crate::terminal::api::Sessions>,
 }
 
 /// Serve the local HTTP API and remove its token file when it stops.
@@ -162,21 +69,19 @@ impl LocalApi {
             }
         };
         let mut account = crate::web_account::Account::open(profile_file)?;
-        account.agent = agent.clone();
+        account.agent = agent;
         account.expected_owner = runtime
             .lock()
             .map_err(|_| "Агент недоступен")?
-            .snapshot()?
-            .network
-            .map(|n| n.user_id);
+            .managed
+            .as_ref()
+            .map(|state| state.map.user.id.clone());
         let token = crate::platform::linux::api_token::create(&token_file)?;
         let state = ApiState {
             account: Arc::new(tokio::sync::Mutex::new(account)),
-            agent,
             runtime,
             token: Arc::new(Zeroizing::new(token)),
-            terminal_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            active_terminal_sessions: Arc::new(AtomicUsize::new(0)),
+            terminal: Arc::default(),
         };
         let (shutdown, shutdown_receiver) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -219,36 +124,14 @@ impl LocalApi {
                 .route("/api/v1/account/activate", post(account_activate))
                 .route("/api/v1/account/token", post(account_token))
                 .route("/api/v1/account/device", post(account_device))
-                .route("/api/v1/terminal/session", post(create_terminal_session))
-                .route(
-                    "/api/v1/local-files",
-                    get(local_file_settings)
-                        .post(save_local_file_settings)
-                        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
-                )
-                .route(
-                    "/api/v1/files/:device_id",
-                    axum::routing::any(proxy_files_root),
-                )
-                .route(
-                    "/api/v1/files/:device_id/",
-                    axum::routing::any(proxy_files_root),
-                )
-                .route(
-                    "/api/v1/files/:device_id/*path",
-                    axum::routing::any(proxy_files),
-                )
+                .merge(crate::services::protected_routes())
                 .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
             let app = Router::new()
                 .route("/", get(index))
                 .route("/app.js", get(javascript))
                 .route("/map.js", get(map_javascript))
-                .route("/xterm.js", get(xterm_javascript))
-                .route("/xterm.css", get(xterm_stylesheet))
                 .route("/style.css", get(stylesheet))
-                // The ticket is authenticated in the first WebSocket frame. It is
-                // deliberately not put in the URL or a browser cookie.
-                .route("/api/v1/terminal/ws", get(terminal_websocket))
+                .merge(crate::services::public_routes())
                 .merge(api)
                 .layer(middleware::from_fn(local_request))
                 .with_state(state);
@@ -299,7 +182,11 @@ impl LocalApi {
 }
 
 impl ApiState {
-    fn service_target(
+    pub(crate) async fn active_agent(&self) -> Option<Arc<crate::managed::Agent>> {
+        self.account.lock().await.agent.clone()
+    }
+
+    pub(crate) fn service_target(
         &self,
         device_id: &str,
         id: &str,
@@ -329,7 +216,7 @@ impl ApiState {
             })
     }
 
-    async fn connect_service(
+    pub(crate) async fn connect_service(
         &self,
         agent: &crate::managed::Agent,
         device_id: &str,
@@ -344,106 +231,6 @@ impl ApiState {
         self.service_target(device_id, id, true)
             .map_err(|(code, message)| (code, message.to_owned()))
     }
-}
-
-async fn proxy_files_root(
-    state: State<ApiState>,
-    Path(device_id): Path<String>,
-    request: Request,
-) -> Response {
-    // Корень опубликованного каталога: axum 0.7 не сопоставляет *path
-    // с пустым остатком пути, поэтому фронтенд (/api/v1/files/<id>/)
-    // раньше получал 404 при открытии File Explorer.
-    proxy_files(state, Path((device_id, String::new())), request).await
-}
-
-async fn proxy_files(
-    State(state): State<ApiState>,
-    Path((device_id, path)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    let agent = state
-        .account
-        .lock()
-        .await
-        .agent
-        .clone()
-        .or_else(|| state.agent.clone());
-    let Some(agent) = agent else {
-        return api_plain(
-            StatusCode::BAD_REQUEST,
-            "File Explorer доступен только в управляемом режиме",
-        );
-    };
-    if device_id.is_empty() || device_id.len() > 128 {
-        return api_plain(
-            StatusCode::BAD_REQUEST,
-            "некорректный идентификатор устройства",
-        );
-    }
-    let target = match state
-        .connect_service(&agent, &device_id, FILE_SERVICE)
-        .await
-    {
-        Ok(target) => target,
-        Err((status, error)) => return api_plain(status, &error),
-    };
-    let target_url = format!(
-        "http://{target}{}",
-        if path.starts_with('/') {
-            path
-        } else {
-            format!("/{path}")
-        }
-    );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(900))
-        .build();
-    let client = match client {
-        Ok(client) => client,
-        Err(_) => return api_plain(StatusCode::BAD_GATEWAY, "file proxy is unavailable"),
-    };
-    let mut outbound = client.request(request.method().clone(), target_url);
-    for (name, value) in request.headers() {
-        if *name != header::HOST
-            && *name != header::AUTHORIZATION
-            && *name != header::CONTENT_LENGTH
-        {
-            outbound = outbound.header(name, value);
-        }
-    }
-    let body = request.into_body().into_data_stream();
-    let response = match outbound.body(reqwest::Body::wrap_stream(body)).send().await {
-        Ok(response) => response,
-        Err(error) => {
-            return api_plain(
-                StatusCode::BAD_GATEWAY,
-                &format!("file service unavailable: {error}"),
-            );
-        }
-    };
-    let status =
-        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut builder = Response::builder().status(status);
-    for (name, value) in response.headers() {
-        if *name != header::CONNECTION && *name != header::TRANSFER_ENCODING {
-            builder = builder.header(name, value);
-        }
-    }
-    builder
-        .body(axum::body::Body::from_stream(response.bytes_stream()))
-        .unwrap_or_else(|_| api_plain(StatusCode::BAD_GATEWAY, "invalid file service response"))
-}
-
-fn api_plain(status: StatusCode, message: &str) -> Response {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(axum::body::Body::from(message.to_owned()))
-        .unwrap_or_else(|_| Response::new(axum::body::Body::empty()))
 }
 
 /// Authenticate a loopback request, dispatch its command, and return a JSON result.
@@ -475,8 +262,7 @@ async fn handle_command(
         )
     })?;
     if let ManagementRequest::Connect { peer_device_id } = request {
-        let web_agent = state.account.lock().await.agent.clone();
-        let agent = state.agent.as_ref().or(web_agent.as_ref()).ok_or_else(|| {
+        let agent = state.active_agent().await.ok_or_else(|| {
             api_error(
                 StatusCode::BAD_REQUEST,
                 "P2P signaling requires managed mode",
@@ -515,38 +301,11 @@ async fn handle_snapshot(
         .map_err(|e| api_error(StatusCode::SERVICE_UNAVAILABLE, &e))
 }
 
-async fn local_file_settings(
-    State(state): State<ApiState>,
-) -> Result<Json<LocalFileSettings>, (StatusCode, Json<CommandResponse>)> {
-    let root_dir = state
-        .runtime
-        .lock()
-        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Агент недоступен"))?
-        .file_root()
-        .map_err(|error| api_error(StatusCode::BAD_REQUEST, &error))?;
-    Ok(Json(LocalFileSettings { root_dir }))
-}
-
-async fn save_local_file_settings(
-    State(state): State<ApiState>,
-    Json(settings): Json<LocalFileSettings>,
-) -> Result<Json<LocalFileSettings>, (StatusCode, Json<CommandResponse>)> {
-    let root_dir = state
-        .runtime
-        .lock()
-        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Агент недоступен"))?
-        .set_file_root(settings.root_dir)
-        .map_err(|error| api_error(StatusCode::BAD_REQUEST, &error))?;
-    Ok(Json(LocalFileSettings { root_dir }))
-}
-
 fn local_public_key(runtime: &Arc<Mutex<Runtime>>) -> Result<String, String> {
     Ok(runtime
         .lock()
         .map_err(|_| "Агент недоступен")?
-        .snapshot()?
-        .interface
-        .public_key)
+        .public_key()?)
 }
 
 async fn account_view(
@@ -575,16 +334,6 @@ async fn account_login(
     State(state): State<ApiState>,
     Json(request): Json<crate::web_account::Login>,
 ) -> Result<Json<crate::web_account::View>, (StatusCode, Json<CommandResponse>)> {
-    if let Some(agent) = &state.agent {
-        let address = crate::web_account::normalize_address(&request.address)
-            .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
-        if address != agent.config.url.trim_end_matches('/') {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "Агент уже подключён к другой сети. Несколько сетей пока не поддерживаются.",
-            ));
-        }
-    }
     state
         .account
         .lock()
@@ -635,15 +384,7 @@ async fn account_token(
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum AccountDevice {
-    RequestAccess {
-        source_device_id: String,
-        target_device_id: String,
-        tcp: Vec<u16>,
-        #[serde(default)]
-        terminal: bool,
-        #[serde(default)]
-        files: bool,
-    },
+    RequestAccess(portal_net::model::RequestAccess),
     DecideAccess {
         request_id: String,
         accept: bool,
@@ -675,25 +416,12 @@ async fn account_device(
         .client()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
     let result = match request {
-        AccountDevice::RequestAccess {
-            source_device_id,
-            target_device_id,
-            tcp,
-            terminal,
-            files,
-        } => client
-            .request_access(&portal_net::model::RequestAccess {
-                source_device_id,
-                target_device_id,
-                tcp,
-                terminal,
-                files,
-            })
-            .await
-            .and_then(|p| {
+        AccountDevice::RequestAccess(request) => {
+            client.request_access(&request).await.and_then(|p| {
                 serde_json::to_value(p)
                     .map_err(|_| portal_net::client::ClientError::InvalidResponse)
-            }),
+            })
+        }
         AccountDevice::DecideAccess { request_id, accept } => client
             .decide_access(&request_id, accept)
             .await
@@ -757,265 +485,6 @@ async fn account_device(
     })
 }
 
-async fn create_terminal_session(
-    State(state): State<ApiState>,
-    Json(request): Json<TerminalSessionRequest>,
-) -> Result<Json<TerminalSessionResponse>, (StatusCode, Json<CommandResponse>)> {
-    let agent = state
-        .account
-        .lock()
-        .await
-        .agent
-        .clone()
-        .or_else(|| state.agent.clone())
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                "терминал доступен только в управляемом режиме",
-            )
-        })?;
-    if request.device_id.is_empty() || request.device_id.len() > 128 {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "некорректный идентификатор устройства",
-        ));
-    }
-    let user = request.user.unwrap_or_else(|| "portal".to_owned());
-    if user.is_empty()
-        || user.len() > 32
-        || user
-            .bytes()
-            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "некорректное имя пользователя терминала",
-        ));
-    }
-    if state.active_terminal_sessions.load(Ordering::Acquire)
-        >= crate::terminal::session::MAX_SESSIONS
-    {
-        return Err(api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "достигнут лимит одновременных терминальных сессий",
-        ));
-    }
-    let target = state
-        .connect_service(&agent, &request.device_id, TERMINAL_SERVICE)
-        .await
-        .map_err(|(status, error)| api_error(status, &error))?;
-    // The listener may have stopped while its last announcement is still valid.
-    if !tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target))
-        .await
-        .is_ok_and(|result| result.is_ok())
-    {
-        return Err(api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Терминал недоступен на этом устройстве",
-        ));
-    }
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let ticket = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let mut sessions = state.terminal_sessions.lock().await;
-    sessions.retain(|_, session| session.expires_at > Instant::now());
-    if sessions.len() >= crate::terminal::session::MAX_SESSIONS {
-        return Err(api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "слишком много ожидающих терминальных сессий",
-        ));
-    }
-    sessions.insert(
-        ticket.clone(),
-        TerminalTicket {
-            device_id: request.device_id,
-            target,
-            user,
-            expires_at: Instant::now()
-                + Duration::from_secs(crate::terminal::session::SESSION_TTL_SECONDS),
-        },
-    );
-    drop(sessions);
-    Ok(Json(TerminalSessionResponse {
-        ticket,
-        expires_in_seconds: crate::terminal::session::SESSION_TTL_SECONDS,
-        status: "starting",
-    }))
-}
-
-async fn terminal_websocket(
-    State(state): State<ApiState>,
-    upgrade: WebSocketUpgrade,
-) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| terminal_socket(socket, state))
-}
-
-async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
-    let Some(Ok(Message::Text(first))) = socket.recv().await else {
-        return;
-    };
-    let request: serde_json::Value = match serde_json::from_str(&first) {
-        Ok(value) => value,
-        Err(_) => {
-            let _ = socket
-                .send(Message::Text(
-                    r#"{"type":"error","message":"invalid session handshake"}"#.into(),
-                ))
-                .await;
-            return;
-        }
-    };
-    if request.get("type").and_then(|value| value.as_str()) != Some("open") {
-        let _ = socket
-            .send(Message::Text(
-                r#"{"type":"error","message":"session handshake required"}"#.into(),
-            ))
-            .await;
-        return;
-    }
-    let Some(ticket) = request.get("ticket").and_then(|value| value.as_str()) else {
-        return;
-    };
-    let session = state.terminal_sessions.lock().await.remove(ticket);
-    let Some(session) = session.filter(|session| session.expires_at > Instant::now()) else {
-        let _ = socket
-            .send(Message::Text(
-                r#"{"type":"error","message":"terminal ticket expired or already used"}"#.into(),
-            ))
-            .await;
-        return;
-    };
-    if state.service_target(&session.device_id, TERMINAL_SERVICE, true) != Ok(session.target) {
-        let _ = socket
-            .send(Message::Text(
-                r#"{"type":"error","message":"Терминал недоступен на этом устройстве"}"#.into(),
-            ))
-            .await;
-        return;
-    }
-    let host = match session.target.ip() {
-        std::net::IpAddr::V4(address) => address.to_string(),
-        std::net::IpAddr::V6(address) => format!("[{address}]"),
-    };
-    let mut child = match Command::new("ssh")
-        .args([
-            "-tt",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ConnectTimeout=12",
-            "-p",
-            &session.target.port().to_string(),
-            &format!("{}@{host}", session.user),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            let message = serde_json::json!({"type":"error", "message": format!("could not start ssh: {error}")}).to_string();
-            let _ = socket.send(Message::Text(message.into())).await;
-            return;
-        }
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        return;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        return;
-    };
-    let Some(mut stderr) = child.stderr.take() else {
-        return;
-    };
-    if state
-        .active_terminal_sessions
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < crate::terminal::session::MAX_SESSIONS).then_some(count + 1)
-        })
-        .is_err()
-    {
-        let _ = child.kill().await;
-        let _ = socket
-            .send(Message::Text(
-                r#"{"type":"error","message":"terminal session limit reached"}"#.into(),
-            ))
-            .await;
-        return;
-    }
-    let active_guard = state.active_terminal_sessions.clone();
-    let mut connected = false;
-    let mut stdout_buffer = vec![0u8; crate::terminal::session::MAX_OUTPUT_FRAME];
-    let mut stderr_buffer = vec![0u8; crate::terminal::session::MAX_STDERR_FRAME];
-    let mut stdout_open = true;
-    let mut stderr_open = true;
-    let mut idle = Box::pin(tokio::time::sleep(Duration::from_secs(
-        crate::terminal::session::IDLE_TIMEOUT_SECONDS,
-    )));
-    loop {
-        tokio::select! {
-            message = socket.recv() => {
-                match message {
-                    Some(Ok(Message::Binary(bytes))) => { if bytes.len() > crate::terminal::session::MAX_INPUT_FRAME || stdin.write_all(&bytes).await.is_err() { break; } idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(crate::terminal::session::IDLE_TIMEOUT_SECONDS)); }
-                    Some(Ok(Message::Text(text))) => {
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-                        match value.get("type").and_then(|value| value.as_str()) {
-                            Some("input") => if let Some(data) = value.get("data").and_then(|value| value.as_str()) { if stdin.write_all(data.as_bytes()).await.is_err() { break; } idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(crate::terminal::session::IDLE_TIMEOUT_SECONDS)); },
-                            Some("resize") => { /* ssh -tt carries the session; resize is an explicit protocol event. */ }
-                            Some("close") => break,
-                            _ => {}
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
-                }
-            }
-            result = stdout.read(&mut stdout_buffer), if stdout_open => {
-                match result {
-                    Ok(0) => stdout_open = false,
-                    Ok(size) => {
-                        if !connected {
-                            let status = Message::Text(r#"{"type":"status","status":"connected"}"#.into());
-                            if socket.send(status).await.is_err() {
-                                break;
-                            }
-                            connected = true;
-                        }
-                        if socket.send(Message::Binary(stdout_buffer[..size].to_vec())).await.is_err() {
-                            break;
-                        }
-                        idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(crate::terminal::session::IDLE_TIMEOUT_SECONDS));
-                    }
-                    Err(_) => break,
-                }
-            }
-            result = stderr.read(&mut stderr_buffer), if stderr_open => {
-                match result { Ok(0) => stderr_open = false, Ok(size) => { let message = serde_json::json!({"type":"stderr", "data": String::from_utf8_lossy(&stderr_buffer[..size])}).to_string(); if socket.send(Message::Text(message.into())).await.is_err() { break; } idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(crate::terminal::session::IDLE_TIMEOUT_SECONDS)); }, Err(_) => break }
-            }
-            result = child.wait() => {
-                let code = result.ok().and_then(|status| status.code()).unwrap_or(1);
-                let message = serde_json::json!({"type":"exit", "status": code}).to_string();
-                let _ = socket.send(Message::Text(message.into())).await;
-                break;
-            }
-            _ = &mut idle => {
-                let message = serde_json::json!({"type":"status", "status":"stale"}).to_string();
-                let _ = socket.send(Message::Text(message.into())).await;
-                break;
-            }
-        }
-    }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    active_guard.fetch_sub(1, Ordering::AcqRel);
-}
-
 async fn index() -> Html<&'static str> {
     Html(include_str!("../web/index.html"))
 }
@@ -1031,20 +500,6 @@ async fn map_javascript() -> impl IntoResponse {
     (
         [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../web/map.js"),
-    )
-}
-
-async fn xterm_javascript() -> impl IntoResponse {
-    (
-        [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../web/xterm.js"),
-    )
-}
-
-async fn xterm_stylesheet() -> impl IntoResponse {
-    (
-        [(CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../web/xterm.css"),
     )
 }
 
@@ -1093,7 +548,7 @@ async fn local_request(
 }
 
 /// Build a JSON error response with the matching HTTP status.
-fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<CommandResponse>) {
+pub(crate) fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<CommandResponse>) {
     (
         status,
         Json(CommandResponse {

@@ -72,13 +72,7 @@ impl Store {
                     [&candidate.id],
                     |row| counter(row, 0),
                 )?;
-                if !incoming.tcp.is_empty()
-                    || incoming.terminal
-                    || incoming.files
-                    || !outgoing.tcp.is_empty()
-                    || outgoing.terminal
-                    || outgoing.files
-                {
+                if !incoming.is_empty() || !outgoing.is_empty() {
                     peers.push(Peer {
                         services: self
                             .services

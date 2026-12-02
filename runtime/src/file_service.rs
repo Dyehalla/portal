@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::any;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -41,7 +41,21 @@ pub(crate) struct FileServiceSupervisor {
     last_error: Option<String>,
 }
 
+pub(crate) fn register(services: &mut crate::services::Services, config: FileServiceConfig) {
+    if config.enabled {
+        services.register(FileServiceSupervisor::new(config));
+    }
+}
+
 impl FileServiceSupervisor {
+    pub(crate) fn snapshot(&self) -> crate::snapshot::FileService {
+        crate::snapshot::FileService {
+            service: self.snapshot_status(),
+            read_only: self.read_only(),
+            last_error: self.last_error().map(str::to_owned),
+        }
+    }
+
     pub(crate) fn new(config: FileServiceConfig) -> Self {
         Self {
             config: watch::Sender::new(Arc::new(config)),
@@ -157,6 +171,10 @@ impl NetworkService for FileServiceSupervisor {
             && self.config.borrow().root_dir.is_dir()
     }
 
+    fn status(&self) -> &'static str {
+        FileServiceSupervisor::status(self)
+    }
+
     fn reconcile(&mut self, addresses: &[std::net::IpAddr]) -> Result<(), String> {
         let result = self.bind(addresses);
         self.last_error = result.as_ref().err().cloned();
@@ -191,6 +209,29 @@ async fn serve_listener(
         .await;
 }
 
+#[derive(Clone, Copy)]
+enum DavMethod {
+    Options,
+    Propfind,
+    Get,
+    Head,
+    Put,
+    Mkcol,
+    Move,
+    Delete,
+}
+
+const DAV_METHODS: [(&str, DavMethod, bool); 8] = [
+    ("OPTIONS", DavMethod::Options, false),
+    ("PROPFIND", DavMethod::Propfind, false),
+    ("GET", DavMethod::Get, false),
+    ("HEAD", DavMethod::Head, false),
+    ("PUT", DavMethod::Put, true),
+    ("MKCOL", DavMethod::Mkcol, true),
+    ("MOVE", DavMethod::Move, true),
+    ("DELETE", DavMethod::Delete, true),
+];
+
 async fn webdav(
     axum::extract::State(config): axum::extract::State<watch::Receiver<Arc<FileServiceConfig>>>,
     request: Request,
@@ -205,36 +246,38 @@ async fn webdav(
         Ok(target) => target,
         Err(response) => return response,
     };
-    let method = request.method().clone();
+    let Some((_, method, writes)) = DAV_METHODS
+        .iter()
+        .find(|(name, _, _)| *name == request.method().as_str())
+    else {
+        return response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", []);
+    };
+    if *writes && config.read_only {
+        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
+    }
     match method {
-        Method::OPTIONS => response(
-            StatusCode::NO_CONTENT,
-            "",
-            [
-                (
-                    "allow",
-                    "OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, MOVE, DELETE",
-                ),
-                ("dav", "1"),
-            ],
-        ),
-        _ if method.as_str() == "PROPFIND" => propfind(&target, &path, request.headers()).await,
-        Method::GET | Method::HEAD => {
+        DavMethod::Options => {
+            let allowed = DAV_METHODS.map(|(name, _, _)| name).join(", ");
+            response(
+                StatusCode::NO_CONTENT,
+                "",
+                [("allow", allowed.as_str()), ("dav", "1")],
+            )
+        }
+        DavMethod::Propfind => propfind(&target, &path, request.headers()).await,
+        DavMethod::Get | DavMethod::Head => {
             get_file(
                 &target,
                 request.headers(),
-                method == Method::HEAD,
+                matches!(method, DavMethod::Head),
                 config.max_file_size,
             )
             .await
         }
-        Method::PUT => put_file(&target, request, &config).await,
-        _ if method.as_str() == "MKCOL" => mutate_dir(&target, &config, true).await,
-        Method::DELETE => delete_entry(&target, &config).await,
-        _ if method.as_str() == "MOVE" => {
-            move_entry(&target, request.headers(), &config.root_dir, &config).await
-        }
-        _ => response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", []),
+        DavMethod::Put => put_file(&target, request, config.max_file_size).await,
+        DavMethod::Mkcol => create_dir(&target).await,
+        DavMethod::Delete => delete_entry(&target).await,
+        DavMethod::Move => move_entry(&target, request.headers(), &config.root_dir).await,
     }
 }
 
@@ -387,58 +430,56 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
     (start <= end && start < size).then_some((start, end - start + 1))
 }
 
-async fn put_file(target: &Path, request: Request, config: &FileServiceConfig) -> Response {
-    if config.read_only {
-        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
-    }
+async fn put_file(target: &Path, request: Request, max_size: u64) -> Response {
     if let Some(parent) = target.parent() {
         if tokio::fs::create_dir_all(parent).await.is_err() {
             return response(StatusCode::CONFLICT, "parent directory unavailable", []);
         }
     }
     let temporary = target.with_extension(format!("portal-upload-{}", rand::random::<u64>()));
-    let mut file = match tokio::fs::File::create(&temporary).await {
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .await
+    {
         Ok(value) => value,
         Err(_) => return response(StatusCode::FORBIDDEN, "cannot create file", []),
     };
-    let mut size = 0u64;
-    let mut stream = http_body_util::BodyExt::into_data_stream(request.into_body());
-    use futures_util::StreamExt;
-    while let Some(chunk) = stream.next().await {
-        let chunk: Bytes = match chunk {
-            Ok(value) => value,
-            Err(_) => {
-                let _ = tokio::fs::remove_file(&temporary).await;
-                return response(StatusCode::BAD_REQUEST, "upload failed", []);
+    let result = async {
+        let mut size = 0u64;
+        let mut stream = http_body_util::BodyExt::into_data_stream(request.into_body());
+        use futures_util::StreamExt;
+        while let Some(chunk) = stream.next().await {
+            let chunk: Bytes = chunk.map_err(|_| (StatusCode::BAD_REQUEST, "upload failed"))?;
+            size = size.saturating_add(chunk.len() as u64);
+            if size > max_size || file.write_all(&chunk).await.is_err() {
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, "file is too large"));
             }
-        };
-        size = size.saturating_add(chunk.len() as u64);
-        if size > config.max_file_size || file.write_all(&chunk).await.is_err() {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return response(StatusCode::PAYLOAD_TOO_LARGE, "file is too large", []);
         }
+        let commit_error = (StatusCode::INSUFFICIENT_STORAGE, "cannot commit upload");
+        file.sync_all().await.map_err(|_| commit_error)?;
+        tokio::fs::rename(&temporary, target)
+            .await
+            .map_err(|_| commit_error)
     }
-    if file.sync_all().await.is_err() || tokio::fs::rename(&temporary, target).await.is_err() {
+    .await;
+    if let Err((status, message)) = result {
+        drop(file);
         let _ = tokio::fs::remove_file(&temporary).await;
-        return response(StatusCode::INSUFFICIENT_STORAGE, "cannot commit upload", []);
+        return response(status, message, []);
     }
     response(StatusCode::CREATED, "", [])
 }
 
-async fn mutate_dir(target: &Path, config: &FileServiceConfig, create: bool) -> Response {
-    if config.read_only {
-        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
-    }
-    if create && tokio::fs::create_dir(target).await.is_err() {
+async fn create_dir(target: &Path) -> Response {
+    if tokio::fs::create_dir(target).await.is_err() {
         return response(StatusCode::CONFLICT, "cannot create directory", []);
     }
     response(StatusCode::CREATED, "", [])
 }
 
-async fn delete_entry(target: &Path, config: &FileServiceConfig) -> Response {
-    if config.read_only {
-        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
-    }
+async fn delete_entry(target: &Path) -> Response {
     let result = match tokio::fs::metadata(target).await {
         Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir(target).await,
         Ok(_) => tokio::fs::remove_file(target).await,
@@ -451,15 +492,7 @@ async fn delete_entry(target: &Path, config: &FileServiceConfig) -> Response {
     }
 }
 
-async fn move_entry(
-    target: &Path,
-    headers: &HeaderMap,
-    root: &Path,
-    config: &FileServiceConfig,
-) -> Response {
-    if config.read_only {
-        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
-    }
+async fn move_entry(target: &Path, headers: &HeaderMap, root: &Path) -> Response {
     let destination = match headers
         .get("destination")
         .and_then(|v| v.to_str().ok())
@@ -486,10 +519,10 @@ async fn move_entry(
     }
 }
 
-fn response(
+fn response<'a>(
     status: StatusCode,
     body: impl Into<Body>,
-    headers: impl IntoIterator<Item = (&'static str, &'static str)>,
+    headers: impl IntoIterator<Item = (&'static str, &'a str)>,
 ) -> Response {
     let mut builder = Response::builder().status(status);
     for (name, value) in headers {
@@ -624,3 +657,5 @@ mod tests {
         server.await.unwrap();
     }
 }
+
+pub(crate) mod api;

@@ -11,23 +11,18 @@ from pathlib import Path
 import subprocess
 import shutil
 import tempfile
-import time
-import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
+
+from system_checks import BIN as BUILD_BIN, enable_loopback, mount_private_system_paths, stop, wait_for
 
 # Copy only the application to prove startup needs no adjacent runtime binary.
 application_directory = tempfile.TemporaryDirectory(prefix="portal-single-binary-")
 BIN = Path(application_directory.name) / "portal"
-shutil.copy2(Path(__file__).resolve().parents[2] / "target/debug/portal", BIN)
+shutil.copy2(BUILD_BIN / "portal", BIN)
 CLI = BIN
-assert os.geteuid() == 0 and Path("/proc/self/uid_map").read_text().split()[2] == "1", "run in an isolated user, mount and network namespace"
-# The mount operations require a mount namespace owned by this user namespace.
-# Refuse to continue on any failure, before writing the tested default paths.
-subprocess.run(["mount", "--make-rprivate", "/"], check=True)
-for directory in ["/etc", "/run"]:
-    subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=755", "tmpfs", directory], check=True)
-subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+mount_private_system_paths()
+enable_loopback()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 key = Path("/etc/portal/device.key")
 
@@ -36,29 +31,25 @@ def start_and_check(arguments, interface="portal0", port=51821, executable=BIN):
     with tempfile.TemporaryFile(mode="w+") as log:
         process = subprocess.Popen([str(executable), *arguments], stdout=log, stderr=log)
         try:
-            deadline = time.monotonic() + 10
-            while True:
+            def readiness():
                 assert process.poll() is None, "runtime exited before readiness"
-                try:
-                    token = Path("/run/portal.token").read_text().strip()
-                    output = os.pread(log.fileno(), 65536, 0).decode()
-                    links = [line.removeprefix("web panel: ") for line in output.splitlines() if line.startswith("web panel: ")]
-                    if not links:
-                        raise ValueError("waiting for startup panel address")
-                    assert len(links) == 1, "startup printed multiple panel addresses"
-                    login = urlsplit(links[0])
-                    assert not login.fragment and token not in output, "runtime log must not contain the local API token"
-                    assert login.hostname == "127.0.0.1" and login.port and login.scheme == "http"
-                    if port:
-                        assert login.port == port, "startup link uses a different port"
-                    base = f"http://{login.netloc}"
-                    request = urllib.request.Request(base + "/api/v1/snapshot", headers={"Authorization": "Bearer " + token})
-                    data = json.loads(opener.open(request, timeout=1).read())
-                    break
-                except (OSError, ValueError, urllib.error.URLError):
-                    if time.monotonic() >= deadline:
-                        raise AssertionError("runtime did not become ready")
-                    time.sleep(0.05)
+                token = Path("/run/portal.token").read_text().strip()
+                output = os.pread(log.fileno(), 65536, 0).decode()
+                links = [line.removeprefix("web panel: ") for line in output.splitlines() if line.startswith("web panel: ")]
+                if not links:
+                    return None
+                assert len(links) == 1, "startup printed multiple panel addresses"
+                login = urlsplit(links[0])
+                assert not login.fragment and token not in output, "runtime log must not contain the local API token"
+                assert login.hostname == "127.0.0.1" and login.port and login.scheme == "http"
+                if port:
+                    assert login.port == port, "startup link uses a different port"
+                base = f"http://{login.netloc}"
+                request = urllib.request.Request(base + "/api/v1/snapshot", headers={"Authorization": "Bearer " + token})
+                with opener.open(request, timeout=1) as response:
+                    return token, login, base, json.load(response)
+
+            token, login, base, data = wait_for(readiness, "runtime readiness", seconds=10, interval=0.05)
             assert data["healthy"] and data["mode"] == "manual"
             assert data["interface"]["name"] == interface
             assert data["interface"]["addresses"] == []
@@ -77,12 +68,7 @@ def start_and_check(arguments, interface="portal0", port=51821, executable=BIN):
             print(log.read())
             raise
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            stop(process)
             assert not Path("/run/portal.token").exists(), "API token was not cleaned up"
 
 

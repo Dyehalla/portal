@@ -17,8 +17,8 @@ import time
 import urllib.error
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "target/debug"
+from system_checks import BIN, enable_loopback, require_isolated_user_namespace, stop, wait_for
+
 PROCESSES = []
 LOGS = []
 os.umask(0o077)
@@ -41,19 +41,6 @@ def write_json(path, value):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(value))
     temp.replace(path)
-
-
-def wait_for(check, description, seconds=12):
-    deadline = time.monotonic() + seconds
-    last = None
-    while time.monotonic() < deadline:
-        try:
-            if check():
-                return
-        except (OSError, ValueError, urllib.error.URLError, subprocess.CalledProcessError) as error:
-            last = error
-        time.sleep(0.1)
-    raise AssertionError(f"timeout: {description}; last error: {last}")
 
 
 def command(config, operation, **values):
@@ -191,11 +178,12 @@ def setup_nat(directory, namespace):
     # Enter B via its persistent namespace process rather than a global netns mount.
     peer_pid = namespace[2]
     run("ip", "link", "set", "client", "netns", peer_pid, prefix=gateway_ns)
-    run("ip", "addr", "add", "10.77.0.1/24", "dev", "lan", prefix=gateway_ns)
+    # Keep the physical NAT LAN separate from the coordinator’s virtual pool.
+    run("ip", "addr", "add", "172.30.50.1/24", "dev", "lan", prefix=gateway_ns)
     run("ip", "link", "set", "lan", "up", prefix=gateway_ns)
-    run("ip", "addr", "add", "10.77.0.2/24", "dev", "client", prefix=namespace)
+    run("ip", "addr", "add", "172.30.50.2/24", "dev", "client", prefix=namespace)
     run("ip", "link", "set", "client", "up", prefix=namespace)
-    run("ip", "route", "add", "default", "via", "10.77.0.1", prefix=namespace)
+    run("ip", "route", "add", "default", "via", "172.30.50.1", prefix=namespace)
     run("sysctl", "-qw", "net.ipv4.ip_forward=1", prefix=gateway_ns)
     rules = """table ip portal_test {
  chain forward {
@@ -205,8 +193,8 @@ def setup_nat(directory, namespace):
  }
  chain postrouting {
   type nat hook postrouting priority srcnat; policy accept;
-  oifname "pb" ip saddr 10.77.0.2 udp sport 51820 snat to 192.0.2.2:45678
-  oifname "pb" ip saddr 10.77.0.2 masquerade
+  oifname "pb" ip saddr 172.30.50.2 udp sport 51820 snat to 192.0.2.2:45678
+  oifname "pb" ip saddr 172.30.50.2 masquerade
  }
 }
 """
@@ -215,12 +203,11 @@ def setup_nat(directory, namespace):
 
 
 def main(directory):
-    assert os.geteuid() == 0, "run using unshare --user --map-root-user --net"
-    assert Path("/proc/self/uid_map").read_text().split()[2] == "1", "use an isolated user namespace"
+    require_isolated_user_namespace()
     peer_namespace = spawn("namespace", ["unshare", "--net", "sleep", "infinity"], directory)
     namespace = ("nsenter", "--target", str(peer_namespace.pid), "--net", "--")
     wait_for(lambda: Path(f"/proc/{peer_namespace.pid}/ns/net").readlink() != Path("/proc/self/ns/net").readlink(), "peer namespace")
-    run("ip", "link", "set", "lo", "up")
+    enable_loopback()
     run("ip", "link", "add", "pa", "type", "veth", "peer", "name", "pb")
     run("ip", "link", "set", "pb", "netns", peer_namespace.pid)
     run("ip", "addr", "add", "192.0.2.1/24", "dev", "pa")
@@ -265,7 +252,7 @@ def main(directory):
     b["_namespace"] = namespace
     identity_a = json.loads(Path(a["coordinator"]["credential_file"]).read_text())["device"]
     identity_b = json.loads(Path(b["coordinator"]["credential_file"]).read_text())["device"]
-    grant = {identity_a["public_key"]: {"tcp": [8080], "files": True, "terminal": True}}
+    grant = {identity_a["public_key"]: {"tcp": [8080], "services": ["files", "terminal"]}}
     write_json(Path(b["coordinator"]["policy_file"]), grant)
 
     if nat:
@@ -337,8 +324,7 @@ else:
         raise AssertionError("manual API changed managed peers")
 
     live = echo(identity_b["ipv4"])
-    coordinator.terminate()
-    coordinator.wait(timeout=5)
+    stop(coordinator)
     write_json(Path(b["coordinator"]["policy_file"]), {})
     time.sleep(1.5)
     assert denied(identity_b["ipv4"], connection=live), "offline local revocation left established flow open"
@@ -372,10 +358,4 @@ with tempfile.TemporaryDirectory(prefix="portal-managed-") as temp:
         raise
     finally:
         for process in reversed(PROCESSES):
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            stop(process)

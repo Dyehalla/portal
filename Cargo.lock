@@ -1083,7 +1083,6 @@ name = "portal-cli"
 version = "0.1.0"
 dependencies = [
  "portal-runtime",
- "serde",
  "serde_json",
  "tempfile",
  "zeroize",

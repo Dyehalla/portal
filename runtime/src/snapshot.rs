@@ -1,7 +1,7 @@
 //! Structured local API view. Credentials and private configuration stay out of it.
 use portal_net::model::ServicePorts;
 use serde::Serialize;
-use std::net::SocketAddr;
+use std::{collections::BTreeSet, net::SocketAddr};
 
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
@@ -18,20 +18,25 @@ pub(crate) struct Snapshot {
 }
 
 #[derive(Serialize)]
-pub(crate) struct FileService {
+pub(crate) struct ServiceStatus {
     pub enabled: bool,
     pub port: u16,
-    pub read_only: bool,
     pub status: &'static str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FileService {
+    #[serde(flatten)]
+    pub service: ServiceStatus,
+    pub read_only: bool,
     pub last_error: Option<String>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Terminal {
-    pub enabled: bool,
-    pub port: u16,
+    #[serde(flatten)]
+    pub service: ServiceStatus,
     pub user: String,
-    pub status: &'static str,
     pub last_exit: Option<String>,
 }
 
@@ -72,9 +77,9 @@ pub(crate) struct Peer {
     pub keepalive_seconds: Option<u64>,
     /// None denotes ordinary WireGuard mode, where Portal TCP ACLs do not apply.
     pub incoming_tcp: Option<Vec<u16>>,
+    pub incoming_services: Option<BTreeSet<String>>,
     pub outgoing_tcp: Option<Vec<u16>>,
-    pub terminal: Option<bool>,
-    pub files: Option<bool>,
+    pub outgoing_services: Option<BTreeSet<String>>,
     pub services: ServicePorts,
     pub traffic: Option<Traffic>,
 }

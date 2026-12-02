@@ -123,7 +123,7 @@ async fn shared_registry_access_requests_require_owner_approval_and_device_ack()
     assert!(!registry.to_string().contains("access_token"));
     assert!(map(&app, &a).await["peers"].as_array().unwrap().is_empty());
     let path = "/api/v1/access-requests";
-    let body = json!({"source_device_id":id(&a),"target_device_id":id(&b),"tcp":[443,22,443]});
+    let body = json!({"source_device_id":id(&a),"target_device_id":id(&b),"permission":{"tcp":[443,22,443],"services":["logs"]}});
     for credential in [None, Some(token(&a))] {
         assert_eq!(
             request(&app, "GET", "/api/v1/devices", credential, Value::Null)
@@ -146,7 +146,10 @@ async fn shared_registry_access_requests_require_owner_approval_and_device_ack()
     );
     let (status, pending) = request(&app, "POST", path, Some(token(&alice)), body.clone()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(pending["tcp"], json!([22, 443]));
+    assert_eq!(
+        pending["permission"],
+        json!({"tcp": [22, 443], "services": ["logs"]})
+    );
     assert_eq!(pending["status"], "pending");
     let duplicate = request(&app, "POST", path, Some(token(&alice)), body)
         .await
@@ -216,8 +219,8 @@ async fn shared_registry_access_requests_require_owner_approval_and_device_ack()
     .await
     .1;
     assert_eq!(
-        desired["permissions"][a["device"]["public_key"].as_str().unwrap()]["tcp"],
-        json!([22, 443])
+        desired["permissions"][a["device"]["public_key"].as_str().unwrap()],
+        json!({"tcp": [22, 443], "services": ["logs"]})
     );
     assert_eq!(
         request(
@@ -232,8 +235,8 @@ async fn shared_registry_access_requests_require_owner_approval_and_device_ack()
         StatusCode::OK
     );
     assert_eq!(
-        map(&app, &a).await["peers"][0]["outgoing"]["tcp"],
-        json!([22, 443])
+        map(&app, &a).await["peers"][0]["outgoing"],
+        json!({"tcp": [22, 443], "services": ["logs"]})
     );
     assert!(
         map(&app, &other).await["peers"]
@@ -247,7 +250,7 @@ async fn shared_registry_access_requests_require_owner_approval_and_device_ack()
         "POST",
         path,
         Some(token(&alice)),
-        json!({"source_device_id":id(&a),"target_device_id":id(&other),"tcp":[8080]}),
+        json!({"source_device_id":id(&a),"target_device_id":id(&other),"permission":{"tcp":[8080]}}),
     )
     .await
     .1;
@@ -581,7 +584,7 @@ async fn permissions_are_explicit_per_source_and_destination_without_owner_inher
     let key = a1["device"]["public_key"].as_str().unwrap();
     assert_eq!(policy["permissions"][key]["tcp"], json!([80, 443]));
     let a_map = map(&app, &a1).await;
-    assert_eq!(a_map["protocol_version"], 2);
+    assert_eq!(a_map["protocol_version"], 3);
     assert_eq!(a_map["peers"].as_array().unwrap().len(), 1);
     assert_eq!(a_map["peers"][0]["device"]["id"], id(&server));
     assert_eq!(a_map["peers"][0]["incoming"]["tcp"], json!([]));
@@ -1208,6 +1211,8 @@ async fn peer_permission_validation_is_atomic_and_empty_ports_do_not_grant_acces
     }
     for invalid_body in [
         json!({"base_revision":1,"rules":[]}),
+        json!({"base_revision":1,"permissions":{(b_key):{"tcp":[],"terminal":true}}}),
+        json!({"base_revision":1,"permissions":{(b_key):{"tcp":[],"files":true}}}),
         json!({"base_revision":1,"permissions":{(b_key):{"tcp":[80],"udp":[53]}}}),
         json!({"base_revision":1,"permissions":{(b_key):{"tcp":[65536]}}}),
     ] {
@@ -1247,88 +1252,22 @@ async fn peer_permission_validation_is_atomic_and_empty_ports_do_not_grant_acces
 }
 
 #[tokio::test]
-async fn migration_preserves_identities_but_archives_user_grants_without_expanding_them() {
+async fn refuses_old_database_without_changing_its_contents() {
     let fixture = Fixture::new();
-    let coordinator = fixture.open().await;
-    let app = coordinator.test_router();
-    let alice = user(&app, "alice").await;
-    let bob = user(&app, "bob").await;
-    let a = device(&app, token(&alice), 32).await;
-    let b = device(&app, token(&bob), 33).await;
-    let before = map(&app, &a).await;
-    let admin = fixture.admin_token();
-    drop(app);
-    drop(coordinator);
-    let old_rules = json!([{"source_user_id":alice["user"]["id"],"traffic":{"protocol":"tcp","ports":[{"start":22,"end":22}]}}]).to_string();
-    {
-        let db =
-            rusqlite::Connection::open(fixture.config.state_dir.join("network.sqlite3")).unwrap();
-        // Reproduce the previous on-disk schema and a previously confirmed user-wide grant.
-        db.execute_batch(
-            "ALTER TABLE users ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;
-            ALTER TABLE devices DROP COLUMN permissions;
-            ALTER TABLE devices ADD COLUMN policy TEXT NOT NULL DEFAULT '[]';
-            PRAGMA user_version=2;",
-        )
+    drop(fixture.open().await);
+    let path = fixture.config.state_dir.join("network.sqlite3");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 8)
         .unwrap();
-        db.execute(
-            "UPDATE devices SET policy=?,policy_revision=5 WHERE id=?",
-            rusqlite::params![old_rules, id(&b)],
-        )
+    let before = fs::read(&path).unwrap();
+
+    let error = Coordinator::open(fixture.config.clone())
+        .await
+        .err()
         .unwrap();
-    }
-    let coordinator = fixture.open().await;
-    let app = coordinator.test_router();
-    assert_eq!(fixture.admin_token(), admin);
-    let after = map(&app, &a).await;
-    assert_eq!(before["network_id"], after["network_id"]);
-    assert_ne!(before["generation"], after["generation"]);
-    assert!(after["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
-    assert_eq!(after["device"], a["device"]);
-    assert!(after["peers"].as_array().unwrap().is_empty());
-    let b_map = map(&app, &b).await;
-    assert_eq!(b_map["policy"]["permissions"], json!({}));
-    assert_eq!(b_map["policy"]["revision"], 6);
-    assert_eq!(
-        publish(&app, &b, 6, tcp_permissions(&a, &[22])).await.0,
-        StatusCode::OK
-    );
-    drop(app);
-    drop(coordinator);
-    {
-        let db =
-            rusqlite::Connection::open(fixture.config.state_dir.join("network.sqlite3")).unwrap();
-        let archive: Value = serde_json::from_slice(
-            &fs::read(fixture.config.state_dir.join("legacy-user-policies.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(archive[id(&b)], old_rules);
-        let has_column: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('devices') WHERE name='legacy_user_policy')",
-            [],|row|row.get(0)).unwrap();
-        assert!(!has_column);
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
-                .unwrap(),
-            8
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(fixture.config.state_dir.join("legacy-user-policies.json"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
-    }
-    let coordinator = fixture.open().await;
-    let restored = map(&coordinator.test_router(), &a).await;
-    assert_eq!(restored["generation"], after["generation"]);
-    assert_eq!(restored["peers"].as_array().unwrap().len(), 1);
+    assert!(error.contains("unsupported coordinator database schema"));
+    assert_eq!(fs::read(path).unwrap(), before);
 }
 
 async fn set_endpoints(app: &Router, d: &Value, endpoint: &str) {
@@ -2028,7 +1967,7 @@ async fn auth_extractor_rejects_ambiguous_headers_and_poll_bounds_are_shared() {
 }
 
 #[tokio::test]
-async fn map_uses_configured_lease_and_legacy_schema_upgrade_preserves_current_permissions() {
+async fn map_uses_configured_lease_and_preserves_current_permissions_after_restart() {
     let mut fixture = Fixture::new();
     fixture.config.lease_seconds = 30;
     let coordinator = fixture.open().await;
@@ -2047,107 +1986,11 @@ async fn map_uses_configured_lease_and_legacy_schema_upgrade_preserves_current_p
     );
     drop(app);
     drop(coordinator);
-    {
-        let db =
-            rusqlite::Connection::open(fixture.config.state_dir.join("network.sqlite3")).unwrap();
-        db.execute_batch(
-            "ALTER TABLE users ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;
-            ALTER TABLE devices ADD COLUMN legacy_user_policy TEXT NOT NULL DEFAULT '[]';
-            PRAGMA user_version=3;",
-        )
-        .unwrap();
-    }
     let coordinator = fixture.open().await;
     let after = map(&coordinator.test_router(), &a).await;
     for field in ["device", "peers", "policy", "generation", "revision"] {
-        assert_eq!(before[field], after[field], "migration preserves {field}");
+        assert_eq!(before[field], after[field], "restart preserves {field}");
     }
-    assert!(
-        fixture
-            .config
-            .state_dir
-            .join("legacy-user-policies.json")
-            .is_file()
-    );
-}
-
-#[tokio::test]
-async fn removing_unused_account_flag_never_reactivates_a_disabled_user() {
-    let fixture = Fixture::new();
-    let coordinator = fixture.open().await;
-    let app = coordinator.test_router();
-    let alice = user(&app, "alice").await;
-    drop(app);
-    drop(coordinator);
-    {
-        let db =
-            rusqlite::Connection::open(fixture.config.state_dir.join("network.sqlite3")).unwrap();
-        db.execute_batch("ALTER TABLE users ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=3;").unwrap();
-        db.execute(
-            "UPDATE users SET revoked=1 WHERE id=?",
-            [alice["user"]["id"].as_str().unwrap()],
-        )
-        .unwrap();
-    }
-    let error = Coordinator::open(fixture.config.clone())
-        .await
-        .err()
-        .expect("disabled account prevents implicit migration");
-    assert!(error.contains("disabled accounts"));
-    let db = rusqlite::Connection::open(fixture.config.state_dir.join("network.sqlite3")).unwrap();
-    assert_eq!(
-        db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
-            .unwrap(),
-        3
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT revoked FROM users WHERE id=?",
-            [alice["user"]["id"].as_str().unwrap()],
-            |r| r.get::<_, u32>(0)
-        )
-        .unwrap(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn migration_does_not_overwrite_a_conflicting_policy_archive() {
-    let fixture = Fixture::new();
-    let coordinator = fixture.open().await;
-    drop(coordinator);
-    {
-        let db =
-            rusqlite::Connection::open(fixture.config.state_dir.join("network.sqlite3")).unwrap();
-        db.execute_batch(
-            "ALTER TABLE users ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;
-            ALTER TABLE devices ADD COLUMN legacy_user_policy TEXT NOT NULL DEFAULT '[]';
-            PRAGMA user_version=3;",
-        )
-        .unwrap();
-    }
-    let archive = fixture.config.state_dir.join("legacy-user-policies.json");
-    use std::io::Write;
-    let mut file = crate::credentials::create_private(&archive).unwrap();
-    file.write_all(b"previous archive\n").unwrap();
-    drop(file);
-    assert!(Coordinator::open(fixture.config.clone()).await.is_err());
-    assert_eq!(fs::read(&archive).unwrap(), b"previous archive\n");
-    {
-        let db =
-            rusqlite::Connection::open(fixture.config.state_dir.join("network.sqlite3")).unwrap();
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
-                .unwrap(),
-            3
-        );
-        let has_archive:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('devices') WHERE name='legacy_user_policy')",[],|r|r.get(0)).unwrap();
-        assert!(has_archive);
-    }
-    // An identical archive left by an interrupted migration can be reused safely.
-    fs::write(&archive, b"{}\n").unwrap();
-    let _coordinator = fixture.open().await;
-    assert_eq!(fs::read(&archive).unwrap(), b"{}\n");
 }
 
 #[tokio::test]

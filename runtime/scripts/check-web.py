@@ -25,7 +25,7 @@ DATA = {
     'interface': {'name': 'portal0', 'listen': '0.0.0.0:51820', 'public_key': 'b' * 64, 'addresses': ['10.20.0.1/32', 'fd00::1/128']},
     'network': {'device_id': 'local', 'device_name': 'Ноутбук', 'network_id': 'network', 'revision': 7, 'user_id': 'owner', 'user_name': 'Анна', 'policy_revision': 3, 'policy_pending': False, 'coordinator_connected': True, 'lease_active': True, 'lease_remaining_seconds': 600},
     'peers': [
-        {'public_key': 'c' * 64, 'device_id': 'server', 'owned': True, 'name': 'Сервер <img src=x onerror=alert(1)>', 'endpoint': '192.0.2.1:51820', 'path': 'offline', 'allowed_ips': ['10.20.0.2/32'], 'keepalive_seconds': 25, 'incoming_tcp': [22], 'outgoing_tcp': [443], 'terminal': True, 'services': {'terminal': 32222, 'future-service': 9443}, 'traffic': {'tx_bytes': 2048, 'rx_bytes': 1024, 'tx_packets': 2, 'rx_packets': 1}},
+        {'public_key': 'c' * 64, 'device_id': 'server', 'owned': True, 'name': 'Сервер <img src=x onerror=alert(1)>', 'endpoint': '192.0.2.1:51820', 'path': 'offline', 'allowed_ips': ['10.20.0.2/32'], 'keepalive_seconds': 25, 'incoming_tcp': [22], 'outgoing_tcp': [443], 'outgoing_services': ['terminal'], 'services': {'terminal': 32222, 'future-service': 9443}, 'traffic': {'tx_bytes': 2048, 'rx_bytes': 1024, 'tx_packets': 2, 'rx_packets': 1}},
         {'public_key': 'd' * 64, 'device_id': 'incoming', 'owned': False, 'name': 'Только входящие', 'endpoint': None, 'path': 'probing', 'allowed_ips': ['10.20.0.3/32'], 'keepalive_seconds': None, 'incoming_tcp': [22], 'outgoing_tcp': [], 'traffic': None},
     ],
     'stats': {'received_udp_packets': 123, 'received_tun_packets': 42, 'dropped_packets': 3, 'udp_send_errors': 2, 'timer_send_errors': 1},
@@ -103,7 +103,7 @@ class Handler(SimpleHTTPRequestHandler):
             if self.path == '/api/v1/account/device':
                 if body['operation'] == 'request_access':
                     assert body['source_device_id'] == 'local' and body['target_device_id'] == 'foreign-isolated'
-                    assert body['tcp'] == [22, 443]
+                    assert body['permission'] == {'tcp': [22, 443], 'services': []}
                     state['requested_access'] = body
                     return self.reply(200, {'status':'pending'})
                 if body['operation'] == 'decide_access':
@@ -223,13 +223,21 @@ def run(browser, base):
     browser.js("const select=document.getElementById('terminal-device');select.value='server';select.dispatchEvent(new Event('change'))")
     browser.wait("!document.getElementById('terminal-open').disabled", 'selecting the available service enables the terminal action')
     removed = state['data']['peers'][0]['services'].pop('terminal')
-    state['data']['peers'][0]['files'] = True
+    state['data']['peers'][0]['outgoing_services'].append('files')
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.querySelector('#terminal-device option[value=server]:disabled') && !document.getElementById('terminal-device').value && document.getElementById('terminal-open').disabled && document.querySelector('#files-device option[value=server]:disabled').textContent.includes('недоступен')", 'a grant alone enables neither service and withdrawal clears the selection')
     state['data']['peers'][0]['services']['terminal'] = removed
-    del state['data']['peers'][0]['files']
+    state['data']['peers'][0]['outgoing_services'].remove('files')
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.querySelector('#terminal-device option[value=server]:enabled')", 'terminal access returns after a fresh announcement')
+    peer = state['data']['peers'][0]
+    saved_ports = peer['outgoing_tcp']
+    peer['outgoing_tcp'] = []
+    browser.js("document.getElementById('refresh').click()")
+    browser.wait("document.getElementById('connection-caption').textContent.includes('Получатель ответит') && !document.getElementById('connect').hidden && !document.getElementById('connect').disabled && !document.getElementById('device-list').textContent.includes('TCP 443')", 'a terminal-only grant allows P2P without an arbitrary TCP grant')
+    peer['outgoing_tcp'] = saved_ports
+    browser.js("document.getElementById('refresh').click()")
+    browser.wait("document.getElementById('device-list').textContent.includes('TCP 443')", 'restoring the TCP grant updates the device list')
     browser.wait("document.getElementById('connection-status').textContent.includes('не подтверждён') && !document.getElementById('connect').disabled", 'endpoint does not imply a direct connection')
     browser.wait("document.getElementById('device-count').textContent === '3' && !document.querySelector('#app img')", 'merged page counts current device and peers without duplicates and escapes names')
     browser.open_page('map')
@@ -289,8 +297,6 @@ def run(browser, base):
         for page in ['devices', 'map', 'network', 'diagnostics']:
             browser.open_page(page)
             browser.wait(f"!document.getElementById('{page}').hidden && document.documentElement.scrollWidth <= window.innerWidth", f'no overflow: {page} at {width}px')
-    browser.js("location.hash='overview'")
-    browser.wait("location.hash === '#devices' && !document.getElementById('devices').hidden", 'legacy overview link opens devices for a connected network')
     state['data']['peers'][0]['name'] = 'Домашний сервер'
     state['data']['peers'][0]['path'] = 'direct'
     browser.js("document.getElementById('refresh').click()")
@@ -323,7 +329,7 @@ def run_account(browser, base):
     browser.call('WebDriver:Navigate', {'url': base + '/#token=' + TOKEN})
     browser.wait("!document.getElementById('app').hidden && !document.getElementById('network').hidden", 'first launch opens network connection')
     network_only = "document.querySelectorAll('.nav-link:not([hidden])').length === 1 && document.querySelector('main > .page:not([hidden])').id === 'network'"
-    for page in ['devices', 'map', 'terminal', 'files', 'diagnostics', 'overview']:
+    for page in ['devices', 'map', 'terminal', 'files', 'diagnostics']:
         browser.js(f"location.hash='{page}'")
         browser.wait(f"location.hash === '#network' && {network_only}", f'#{page} is unavailable before connecting')
     browser.call('WebDriver:Navigate', {'url': base + '/?bookmark=1#map'})
@@ -364,9 +370,9 @@ def run_account(browser, base):
     browser.js("window.policyButtonObserver.disconnect()")
     browser.js("document.getElementById('add-rule').click()")
     browser.wait("!document.getElementById('policy-form').checkValidity()", 'source must be selected before saving')
-    browser.wait("document.querySelector('.service-checkbox[data-terminal]') && document.querySelector('.service-checkbox[data-files]') && !document.querySelector('.service-checkbox[data-port]')", 'policy editor shows service toggles and leaves TCP ports to the text field')
+    browser.wait("document.querySelector('.service-checkbox[data-service=terminal]') && document.querySelector('.service-checkbox[data-service=files]') && !document.querySelector('.service-checkbox[data-port]')", 'policy editor shows service toggles and leaves TCP ports to the text field')
     browser.wait("document.querySelector('.rule-source').tagName === 'SELECT' && !document.querySelector('.rule-source option[value=\"'+'e'.repeat(64)+'\"]') && document.querySelectorAll('.rule-source option[value=\"'+'b'.repeat(64)+'\"]').length === 1 && document.querySelector('.rule-source').textContent.includes('Мой ноутбук') && document.querySelector('.rule-source').textContent.includes('Только входящие')", 'source picker shows named devices, deduplicates current device and excludes target')
-    browser.js("document.querySelector('.rule-source').value='b'.repeat(64);document.querySelector('.rule-source').dispatchEvent(new Event('change'));document.querySelector('.service-checkbox[data-terminal]').click();document.querySelector('.rule-ports').value='22, 443, 8080, 8080';document.querySelector('.rule-ports').dispatchEvent(new Event('input'))")
+    browser.js("document.querySelector('.rule-source').value='b'.repeat(64);document.querySelector('.rule-source').dispatchEvent(new Event('change'));document.querySelector('.service-checkbox[data-service=terminal]').click();document.querySelector('.rule-ports').value='22, 443, 8080, 8080';document.querySelector('.rule-ports').dispatchEvent(new Event('input'))")
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.querySelector('.rule-ports').value === '22, 443, 8080, 8080' && document.getElementById('policy-status').textContent.includes('несохранённые')", 'background refresh preserves unsaved editor')
     state['policy']['revision'] = 1
@@ -376,7 +382,7 @@ def run_account(browser, base):
     browser.js("document.getElementById('policy-form').requestSubmit()")
     browser.wait("document.getElementById('policy-status').textContent.includes('ожидает устройства')", 'saved policy is pending until device acknowledgement')
     browser.wait("!!document.querySelector('#map-list .x6-edge path[stroke-dasharray=\"5 4\"]')", 'unacknowledged permission has a dashed arrow')
-    assert state['policy']['permissions'] == {'b'*64: {'tcp': [22, 443, 8080], 'terminal': True}}, 'terminal and custom ports are saved independently'
+    assert state['policy']['permissions'] == {'b'*64: {'tcp': [22, 443, 8080], 'services': ['terminal']}}, 'terminal and custom ports are saved independently'
     state['policy']['applied_revision'] = 1
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.getElementById('policy-status').textContent.includes('Применено')", 'device acknowledgement confirms exact revision')
@@ -393,8 +399,8 @@ def run_account(browser, base):
     browser.wait("document.getElementById('details-dialog').open && document.getElementById('peer-detail-list').textContent.includes('Применено')", 'map opens device details and known policy state')
     browser.js("document.getElementById('edit-permissions').click()")
     browser.wait("document.querySelector('.rule-source') !== null", 'saved rule restored for bulk preview')
-    browser.wait("document.querySelector('.service-checkbox[data-terminal]').checked && document.querySelector('.rule-ports').value === '22, 443, 8080'", 'saved terminal permission and extra ports restore')
-    browser.js("document.querySelector('.service-checkbox[data-terminal]').click()")
+    browser.wait("document.querySelector('.service-checkbox[data-service=terminal]').checked && document.querySelector('.rule-ports').value === '22, 443, 8080'", 'saved terminal permission and extra ports restore')
+    browser.js("document.querySelector('.service-checkbox[data-service=terminal]').click();document.querySelector('.service-checkbox[data-service=files]').click()")
     state['account']['devices'].append({'id': 'other', 'owner_user_id': 'owner', 'name': 'Другой сервер', 'public_key': 'f'*64, 'ipv4': '10.20.0.5', 'ipv6': 'fd00::5'})
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.getElementById('device-list').textContent.includes('Другой сервер')", 'new own target loaded')
@@ -413,7 +419,7 @@ def run_account(browser, base):
     browser.js("document.getElementById('confirm-bulk').click();document.getElementById('confirm-bulk').click()")
     browser.wait("document.getElementById('bulk-results').textContent.includes('Конфликт') && document.getElementById('bulk-results').textContent.includes('ожидает устройства')", 'bulk reports partial conflict and pending success independently')
     assert len(state['bulk_writes']) == 2, state['bulk_writes']
-    assert state['bulk_policies']['other']['permissions'] == {'d'*64: {'tcp': [22]}, 'b'*64: {'tcp': [443, 8443]}}, 'bulk must preserve other sources'
+    assert state['bulk_policies']['other']['permissions'] == {'d'*64: {'tcp': [22]}, 'b'*64: {'tcp': [443, 8443], 'services': ['files']}}, 'bulk must save services and preserve other sources'
     browser.wait("document.querySelector('.rule-ports').value === '443, 8443' && document.getElementById('policy-status').textContent.includes('несохранённые')", 'bulk does not overwrite editor draft')
     state['bulk_policies']['other']['applied_revision'] = 5
     browser.js("document.getElementById('refresh').click()")
@@ -440,10 +446,10 @@ def run_shared_registry(browser):
     browser.wait("document.getElementById('details-dialog').open && document.getElementById('owner-actions').hidden && !document.getElementById('request-access-form').hidden && document.getElementById('connect').hidden", 'foreign device offers access request and never owner actions')
     browser.js("document.getElementById('request-ports').value='22, 443';document.getElementById('request-access-form').requestSubmit()")
     browser.wait("!document.getElementById('request-access-submit').disabled", 'request submitted')
-    assert state['requested_access']['tcp'] == [22,443]
+    assert state['requested_access']['permission']['tcp'] == [22,443]
     browser.js("document.getElementById('close-details').click()")
     current = state['account']['devices'][0]
-    state['account']['access_requests'] = [dict(id='req-'+str(i),source=foreign,target=current,requester_name='Коллега',tcp=[22],status='pending',created_at=int(time.time()),expires_at=int(time.time())+86400,policy_revision=None) for i in range(2)]
+    state['account']['access_requests'] = [dict(id='req-'+str(i),source=foreign,target=current,requester_name='Коллега',permission={'tcp':[22]},status='pending',created_at=int(time.time()),expires_at=int(time.time())+86400,policy_revision=None) for i in range(2)]
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.querySelectorAll('#access-request-list button').length === 4 && !document.getElementById('access-notifications').hidden", 'incoming notifications offer accept and decline')
     browser.js("document.querySelector('#access-request-list article button').click()")

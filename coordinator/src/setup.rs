@@ -290,24 +290,22 @@ fn collect<R: BufRead, W: Write>(
             "Приватная IPv4-подсеть /16–/30",
             "10.77.0.0/16",
             |value| {
-                let mut candidate = config.clone();
-                candidate.ipv4_network = value
+                let network = value
                     .parse()
                     .map_err(|_| "Неверная IPv4-подсеть".to_owned())?;
-                candidate.validate()?;
-                Ok(candidate.ipv4_network)
+                Config::validate_ipv4_pool(network)?;
+                Ok(network)
             },
         )?;
         config.ipv6_network = prompt.validated(
             "ULA IPv6-подсеть /64",
             "fd77:706f:7274::/64",
             |value| {
-                let mut candidate = config.clone();
-                candidate.ipv6_network = value
+                let network = value
                     .parse()
                     .map_err(|_| "Неверная IPv6-подсеть".to_owned())?;
-                candidate.validate()?;
-                Ok(candidate.ipv6_network)
+                Config::validate_ipv6_pool(network)?;
+                Ok(network)
             },
         )?;
     }

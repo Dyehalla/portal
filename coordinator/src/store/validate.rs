@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 
 pub(super) fn name(value: &str) -> Result<String> {
     let value = value.trim();
@@ -12,54 +12,34 @@ pub(super) fn name(value: &str) -> Result<String> {
 }
 
 pub(super) fn public_key(value: &str) -> Result<String> {
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::bad_request(
-            "public_key must contain 64 hexadecimal WireGuard key characters",
-        ));
-    }
-    let mut key = [0; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16)
-            .map_err(|_| Error::bad_request("invalid public_key"))?;
-    }
-    // Reject alternative encodings of the same X25519 coordinate, as well as low-order keys.
-    let mut modulus = [0xff; 32];
-    modulus[0] = 0xed;
-    modulus[31] = 0x7f;
-    if key.iter().rev().cmp(modulus.iter().rev()) != std::cmp::Ordering::Less
-        || x25519_dalek::x25519([9; 32], key) == [0; 32]
-    {
-        return Err(Error::bad_request(
-            "public_key must be a canonical contributory WireGuard public key",
-        ));
-    }
+    use portal_net::validate::{PublicKeyError, public_key};
+    public_key(value).map_err(|error| {
+        Error::bad_request(match error {
+            PublicKeyError::Encoding => {
+                "public_key must contain 64 hexadecimal WireGuard key characters"
+            }
+            PublicKeyError::Coordinate => {
+                "public_key must be a canonical contributory WireGuard public key"
+            }
+        })
+    })?;
     Ok(value.to_ascii_lowercase())
 }
 
 pub(super) fn endpoints(mut values: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
-    if values.len() > 8
-        || values.iter().any(|a| {
-            a.port() == 0
-                || a.ip().is_unspecified()
-                || a.ip().is_multicast()
-                || a.ip() == Ipv4Addr::BROADCAST
-        })
-    {
-        return Err(Error::bad_request(
+    portal_net::validate::validate_endpoints(&values).map_err(|_| {
+        Error::bad_request(
             "endpoints must contain at most eight unicast IP:port addresses with nonzero ports",
-        ));
-    }
+        )
+    })?;
     values.sort();
     values.dedup();
     Ok(values)
 }
 
 pub(super) fn tcp_ports(mut ports: Vec<u16>) -> Result<Vec<u16>> {
-    if ports.len() > 1024 || ports.contains(&0) {
-        return Err(Error::bad_request(
-            "TCP permissions allow at most 1024 ports in 1-65535",
-        ));
-    }
+    portal_net::validate::validate_tcp_ports(&ports)
+        .map_err(|_| Error::bad_request("TCP permissions allow at most 1024 ports in 1-65535"))?;
     ports.sort_unstable();
     ports.dedup();
     Ok(ports)

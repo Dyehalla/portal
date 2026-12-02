@@ -1,0 +1,96 @@
+export function terminalScreen({$, api, serviceDataAvailable, session}) {
+  let terminalSocket = null;
+  let terminalInstance = null;
+  let terminalOpening = false;
+
+  function terminalStatus(message, error = false) {
+    $("terminal-status").textContent = message;
+    $("terminal-status").classList.toggle("error", error);
+  }
+  function updateControls() {
+    $("terminal-open").disabled =
+      !!terminalSocket || terminalOpening || !serviceDataAvailable() || !$("terminal-device").value;
+  }
+
+  function closeTerminal() {
+    if (terminalSocket) {
+      if (terminalSocket.readyState === WebSocket.OPEN) terminalSocket.send(JSON.stringify({ type: "close" }));
+      terminalSocket.close();
+      terminalSocket = null;
+    }
+    if ($("terminal-close")) $("terminal-close").disabled = true;
+    updateControls();
+  }
+  async function openTerminal(event) {
+    event.preventDefault();
+    if (!serviceDataAvailable() || terminalSocket || terminalOpening) return;
+    const deviceId = $("terminal-device").value;
+    const user = $("terminal-user").value.trim() || "portal";
+    if (!deviceId) return;
+    const openingSession = session();
+    terminalOpening = true;
+    updateControls();
+    terminalStatus("Проверяем разрешение и прямой путь…");
+    try {
+      if (!terminalInstance) {
+        terminalInstance = new window.Terminal({ convertEol: true, cursorBlink: true });
+        terminalInstance.open($("terminal-screen"));
+        terminalInstance.onResize(({ cols, rows }) => {
+          if (terminalSocket?.readyState === WebSocket.OPEN)
+            terminalSocket.send(JSON.stringify({ type: "resize", cols, rows }));
+        });
+        terminalInstance.onData((data) => {
+          if (terminalSocket?.readyState === WebSocket.OPEN) terminalSocket.send(new TextEncoder().encode(data));
+        });
+      }
+      terminalInstance.clear();
+      const data = await api("terminal/session", { device_id: deviceId, user });
+      if (openingSession !== session() || $("terminal-device").value !== deviceId) return;
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(`${protocol}//${location.host}/api/v1/terminal/ws`);
+      terminalSocket = socket;
+      socket.binaryType = "arraybuffer";
+      socket.onopen = () => {
+        socket.send(JSON.stringify({ type: "open", ticket: data.ticket, cols: terminalInstance.cols, rows: terminalInstance.rows }));
+        terminalStatus("Подключение…");
+        $("terminal-close").disabled = false;
+        terminalInstance.focus();
+      };
+      socket.onmessage = (event) => {
+        if (typeof event.data === "string") {
+          try {
+            const message = JSON.parse(event.data);
+            if (message.type === "status") terminalStatus(message.status === "connected" ? "Подключено" : message.status);
+            else if (message.type === "stderr") terminalInstance.write(message.data);
+            else if (message.type === "exit") { terminalStatus(`Сессия завершена (код ${message.status})`); closeTerminal(); }
+            else if (message.type === "error") { terminalStatus(message.message, true); closeTerminal(); }
+          } catch { terminalInstance.write(event.data); }
+        } else terminalInstance.write(new Uint8Array(event.data));
+      };
+      socket.onclose = () => { if (terminalSocket === socket) { terminalSocket = null; $("terminal-close").disabled = true; updateControls(); terminalStatus("Сессия закрыта"); } };
+      socket.onerror = () => terminalStatus("WebSocket терминала недоступен", true);
+    } catch (error) {
+      if (openingSession === session()) terminalStatus(error.message, true);
+    } finally {
+      terminalOpening = false;
+      updateControls();
+    }
+  }
+
+  $("terminal-form").addEventListener("submit", openTerminal);
+  $("terminal-device").addEventListener("change", updateControls);
+  $("terminal-close").addEventListener("click", () => {
+    closeTerminal();
+    terminalStatus("Сессия закрыта");
+  });
+
+  return {
+    id: "terminal",
+    name: "Удалённый терминал",
+    reset: closeTerminal,
+    updateControls,
+    unavailable() {
+      if (!terminalSocket) terminalStatus("Терминал недоступен", true);
+    },
+  };
+}

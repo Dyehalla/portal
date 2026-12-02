@@ -320,78 +320,56 @@ impl Device {
         let key = config.public_key;
         let requested_endpoint = config.endpoint;
         let existing = read_lock(&self.state).peers.get(&key).cloned();
-        let mut pending_handshake = None;
+        let allowed_ips = std::mem::take(&mut config.allowed_ips);
         if let Some(existing) = existing {
-            let psk = config.preshared_key;
             let (replace_tunnel, old_endpoint) = {
                 let runtime = lock(&existing.runtime);
                 (
-                    runtime.preshared_key != psk || runtime.keepalive != keepalive,
+                    runtime.preshared_key != config.preshared_key || runtime.keepalive != keepalive,
                     runtime.endpoint,
                 )
             };
             if replace_tunnel {
-                let index = self.reserve_peer_index()?;
-                let replacement = Arc::new(Peer::new(
-                    key,
-                    index,
-                    PeerRuntime {
-                        path: crate::path::DirectPath::default(),
-                        tunnel: self.make_tunnel(key, psk, keepalive, index),
-                        endpoint: requested_endpoint.or(old_endpoint),
-                        preshared_key: psk,
-                        keepalive,
-                        pending_handshake: false,
-                    },
-                ));
-                write_lock(&self.state).replace_peer(
-                    &existing,
-                    replacement,
-                    std::mem::take(&mut config.allowed_ips),
-                );
+                let replacement =
+                    self.build_peer(&config, keepalive, requested_endpoint.or(old_endpoint))?;
+                write_lock(&self.state).replace_peer(&existing, replacement, allowed_ips);
             } else {
                 let mut state = write_lock(&self.state);
-                state.replace_routes(&existing, std::mem::take(&mut config.allowed_ips));
+                state.replace_routes(&existing, allowed_ips);
                 if let Some(endpoint) = requested_endpoint {
-                    lock(&existing.runtime).endpoint = Some(endpoint);
-                }
-                drop(state);
-                if requested_endpoint.is_some() {
-                    pending_handshake = prepare_pending_handshake(&existing);
-                }
-            }
-            drop(_management);
-            if let (Some(endpoint), Some(packet)) = (requested_endpoint, pending_handshake) {
-                let result = self
-                    .io
-                    .as_ref()
-                    .expect("running device owns its backend")
-                    .send_udp(endpoint, &packet);
-                if result.is_ok() {
-                    lock(&existing.runtime).pending_handshake = false;
-                } else {
-                    self.stats.udp_send_errors.fetch_add(1, Ordering::Relaxed);
+                    let mut runtime = lock(&existing.runtime);
+                    runtime.endpoint = Some(endpoint);
+                    drop(state);
+                    self.send_pending_handshake(&mut runtime, endpoint);
                 }
             }
-            return Ok(());
+        } else {
+            let peer = self.build_peer(&config, keepalive, requested_endpoint)?;
+            write_lock(&self.state).insert(peer, allowed_ips);
         }
+        Ok(())
+    }
 
+    fn build_peer(
+        &self,
+        config: &PeerConfig,
+        keepalive: Option<u16>,
+        endpoint: Option<SocketAddr>,
+    ) -> Result<Arc<Peer>, DeviceError> {
         let index = self.reserve_peer_index()?;
-        let peer = Arc::new(Peer::new(
+        let key = config.public_key;
+        Ok(Arc::new(Peer::new(
             key,
             index,
             PeerRuntime {
                 path: crate::path::DirectPath::default(),
                 tunnel: self.make_tunnel(key, config.preshared_key, keepalive, index),
-                endpoint: config.endpoint,
+                endpoint,
                 preshared_key: config.preshared_key,
                 keepalive,
                 pending_handshake: false,
             },
-        ));
-        write_lock(&self.state).insert(peer, std::mem::take(&mut config.allowed_ips));
-        drop(_management);
-        Ok(())
+        )))
     }
 
     /// Update the bounded candidate set. Only authenticated WireGuard replies verify a path.
@@ -502,36 +480,30 @@ impl Device {
         let _management = lock(&self.management);
         self.ensure_running()?;
         let peer = self.peer(public_key)?;
-        let mut buffer = Vec::new();
-        let pending = {
-            let mut runtime = lock(&peer.runtime);
-            runtime.endpoint = Some(endpoint);
-            if runtime.pending_handshake {
-                buffer.resize(MAX_DATAGRAM_SIZE, 0);
-                match runtime
-                    .tunnel
-                    .format_handshake_initiation(&mut buffer, true)
-                {
-                    TunnResult::WriteToNetwork(packet) => Some(packet.to_vec()),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(packet) = pending {
+        let mut runtime = lock(&peer.runtime);
+        runtime.endpoint = Some(endpoint);
+        self.send_pending_handshake(&mut runtime, endpoint);
+        Ok(())
+    }
+
+    // Call with management locked so the peer stays current through the send.
+    fn send_pending_handshake(&self, runtime: &mut PeerRuntime, endpoint: SocketAddr) {
+        if !runtime.pending_handshake {
+            return;
+        }
+        let mut buffer = vec![0; MAX_DATAGRAM_SIZE];
+        if let Some(packet) = prepare_pending_handshake(runtime, &mut buffer) {
             let result = self
                 .io
                 .as_ref()
                 .expect("running device owns its backend")
-                .send_udp(endpoint, &packet);
-            if result.is_err() {
-                self.stats.udp_send_errors.fetch_add(1, Ordering::Relaxed);
+                .send_udp(endpoint, packet);
+            if result.is_ok() {
+                runtime.pending_handshake = false;
             } else {
-                lock(&peer.runtime).pending_handshake = false;
+                self.stats.udp_send_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Ok(())
     }
 
     /// Discard pending plaintext without replacing the peer's cryptographic session.
@@ -688,17 +660,12 @@ pub(crate) fn allowed_source(
 }
 
 // Format a replacement initiation for packets queued before an endpoint existed.
-fn prepare_pending_handshake(peer: &Arc<Peer>) -> Option<Vec<u8>> {
-    let mut runtime = lock(&peer.runtime);
-    if !runtime.pending_handshake {
-        return None;
-    }
-    let mut buffer = vec![0; MAX_DATAGRAM_SIZE];
-    match runtime
-        .tunnel
-        .format_handshake_initiation(&mut buffer, true)
-    {
-        TunnResult::WriteToNetwork(packet) => Some(packet.to_vec()),
+fn prepare_pending_handshake<'a>(
+    runtime: &mut PeerRuntime,
+    buffer: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    match runtime.tunnel.format_handshake_initiation(buffer, true) {
+        TunnResult::WriteToNetwork(packet) => Some(packet),
         _ => None,
     }
 }

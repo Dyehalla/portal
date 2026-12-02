@@ -80,18 +80,8 @@ impl Config {
         if self.tls.cert_file.as_os_str().is_empty() || self.tls.key_file.as_os_str().is_empty() {
             return Err("TLS certificate and key files are required".into());
         }
-        if self.stun.endpoints.len() > 8
-            || self.stun.endpoints.iter().any(|e| {
-                e.port() == 0
-                    || e.ip().is_unspecified()
-                    || e.ip().is_multicast()
-                    || e.ip() == std::net::Ipv4Addr::BROADCAST
-            })
-        {
-            return Err(
-                "STUN endpoints must contain at most eight unicast IP:port addresses".into(),
-            );
-        }
+        portal_net::validate::validate_endpoints(&self.stun.endpoints)
+            .map_err(|_| "STUN endpoints must contain at most eight unicast IP:port addresses")?;
         if !self.stun.enabled && (!self.stun.endpoints.is_empty() || self.stun.listen.is_some()) {
             return Err("disabled STUN must not specify listen or endpoints".into());
         }
@@ -101,16 +91,25 @@ impl Config {
         if !(30..=3600).contains(&self.lease_seconds) {
             return Err("lease_seconds must be between 30 and 3600".into());
         }
-        if !self.ipv4_network.network().is_private()
-            || !self.ipv4_network.broadcast().is_private()
-            || !(16..=30).contains(&self.ipv4_network.prefix_len())
-            || self.ipv4_network.addr() != self.ipv4_network.network()
+        Self::validate_ipv4_pool(self.ipv4_network)?;
+        Self::validate_ipv6_pool(self.ipv6_network)
+    }
+
+    pub fn validate_ipv4_pool(network: Ipv4Net) -> Result<(), String> {
+        if !network.network().is_private()
+            || !network.broadcast().is_private()
+            || !(16..=30).contains(&network.prefix_len())
+            || network.addr() != network.network()
         {
             return Err("ipv4_network must be an aligned private /16 to /30 network".into());
         }
-        if self.ipv6_network.network().segments()[0] & 0xfe00 != 0xfc00
-            || self.ipv6_network.prefix_len() != 64
-            || self.ipv6_network.addr() != self.ipv6_network.network()
+        Ok(())
+    }
+
+    pub fn validate_ipv6_pool(network: Ipv6Net) -> Result<(), String> {
+        if network.network().segments()[0] & 0xfe00 != 0xfc00
+            || network.prefix_len() != 64
+            || network.addr() != network.network()
         {
             return Err("ipv6_network must be an aligned ULA /64 network".into());
         }

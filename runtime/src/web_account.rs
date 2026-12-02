@@ -1,7 +1,7 @@
 //! Single-network account session, persisted by the agent, never browser storage.
 use crate::{
     ManagedConfig,
-    managed::{Agent, Prepared},
+    managed::{Agent, CredentialFile, Prepared},
     private_file,
     runtime::Runtime,
 };
@@ -133,6 +133,15 @@ impl Account {
     }
     pub async fn login(&mut self, request: Login, key: &str) -> Result<View, String> {
         let address = normalize_address(&request.address)?;
+        if self
+            .agent
+            .as_ref()
+            .is_some_and(|agent| address != agent.config.url.trim_end_matches('/'))
+        {
+            return Err(
+                "Агент уже подключён к другой сети. Несколько сетей пока не поддерживаются.".into(),
+            );
+        }
         let path = self
             .path
             .as_ref()
@@ -188,6 +197,26 @@ impl Account {
             self.profile.as_ref().and_then(|p| p.config.ca_file.clone())
         };
         let client = CoordinatorClient::new(&address, secret.clone(), ca_file.as_deref())?;
+        let new_profile = |token, registration_name, user| Profile {
+            config: self
+                .agent
+                .as_ref()
+                .map(|a| a.config.clone())
+                .unwrap_or(ManagedConfig {
+                    url: address.clone(),
+                    credential_file: path.with_extension("device.json"),
+                    policy_file: path.with_extension("policy.json"),
+                    map_file: path.with_extension("map.json"),
+                    ca_file: ca_file.clone(),
+                    device_name: format!("device-{:08x}", rand::random::<u32>()),
+                    ..Default::default()
+                }),
+            token,
+            registration_name,
+            user,
+            network_id: None,
+            pending_device_token: None,
+        };
         if !registering {
             let user = client.me().await.map_err(failure)?;
             if self
@@ -212,46 +241,12 @@ impl Account {
                 p.user = Some(user);
                 p.config.ca_file = ca_file;
             } else {
-                self.profile = Some(Profile {
-                    config: self.agent.as_ref().map(|a| a.config.clone()).unwrap_or(
-                        ManagedConfig {
-                            url: address,
-                            credential_file: path.with_extension("device.json"),
-                            policy_file: path.with_extension("policy.json"),
-                            map_file: path.with_extension("map.json"),
-                            ca_file: ca_file.clone(),
-                            device_name: format!("device-{:08x}", rand::random::<u32>()),
-                            ..Default::default()
-                        },
-                    ),
-                    token: secret,
-                    registration_name: None,
-                    user: Some(user),
-                    network_id: None,
-                    pending_device_token: None,
-                });
+                self.profile = Some(new_profile(secret, None, Some(user)));
             }
             self.save()?;
         } else {
             if self.profile.is_none() {
-                self.profile = Some(Profile {
-                    config: self.agent.as_ref().map(|a| a.config.clone()).unwrap_or(
-                        ManagedConfig {
-                            url: address,
-                            credential_file: path.with_extension("device.json"),
-                            policy_file: path.with_extension("policy.json"),
-                            map_file: path.with_extension("map.json"),
-                            ca_file: ca_file.clone(),
-                            device_name: format!("device-{:08x}", rand::random::<u32>()),
-                            ..Default::default()
-                        },
-                    ),
-                    token: secret,
-                    registration_name: request.user_name.clone(),
-                    user: None,
-                    network_id: None,
-                    pending_device_token: None,
-                });
+                self.profile = Some(new_profile(secret, request.user_name.clone(), None));
                 self.save()?; // Before sending: a timeout can safely resume the same registration.
             }
             if self.profile.as_ref().unwrap().user.is_none() {
@@ -374,8 +369,8 @@ impl Account {
             {
                 return Err("Координатор вернул другое устройство".into());
             }
-            let bytes = Zeroizing::new(serde_json::to_vec(&serde_json::json!({"coordinator": p.config.url, "device": reply.device, "access_token": reply.access_token})).map_err(|_| "Ошибка сохранения credentials")?);
-            private_file::write(&p.config.credential_file, &bytes, true)?;
+            CredentialFile::from_registration(p.config.url.clone(), reply)
+                .save(&p.config.credential_file)?;
             if let Some(mut token) = p.pending_device_token.take() {
                 token.zeroize();
             }
@@ -402,9 +397,7 @@ impl Account {
         let key = runtime
             .lock()
             .map_err(|_| "Агент недоступен")?
-            .snapshot()?
-            .interface
-            .public_key;
+            .public_key()?;
         self.enroll(name, &key).await?;
         let p = self.profile.as_ref().unwrap();
         let prepared =
@@ -442,6 +435,8 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestCoordinator;
+    use std::os::unix::fs::PermissionsExt;
     #[test]
     fn addresses_use_https_standard_port_and_reject_non_origins() {
         assert_eq!(
@@ -464,22 +459,10 @@ mod tests {
     }
     #[tokio::test]
     async fn account_registration_trust_restart_and_enrollment_resume_without_tun() {
-        use portal_coordinator::{Coordinator, config::Config};
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-            .unwrap();
-        let ca = dir.path().join("server.pem");
-        let tls_key = dir.path().join("server.key");
-        std::fs::write(&ca, cert.cert.pem()).unwrap();
-        std::fs::write(&tls_key, cert.key_pair.serialize_pem()).unwrap();
-        let config: Config = serde_json::from_value(serde_json::json!({"listen":"127.0.0.1:0","state_dir":dir.path().join("server"),"tls":{"cert_file":ca,"key_file":tls_key}})).unwrap();
-        let server = Coordinator::open(config).await.unwrap();
-        let handle = axum_server::Handle::new();
-        let task = tokio::spawn(server.serve(handle.clone()));
-        let address = format!("https://{}", handle.listening().await.unwrap());
-        let path = dir.path().join("account.json");
+        let server = TestCoordinator::start().await;
+        let address = &server.url;
+        let ca_pem = std::fs::read_to_string(&server.ca).unwrap();
+        let path = server.path().join("account.json");
         let key = portal_net::policy::key_hex(
             &boringtun::x25519::PublicKey::from(&boringtun::x25519::StaticSecret::from([31; 32]))
                 .to_bytes(),
@@ -509,7 +492,7 @@ mod tests {
                     address: address.clone(),
                     token: None,
                     user_name: Some("Анна".into()),
-                    ca_pem: Some(cert.cert.pem()),
+                    ca_pem: Some(ca_pem),
                 },
                 &key,
             )
@@ -563,7 +546,6 @@ mod tests {
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        handle.shutdown();
-        task.await.unwrap().unwrap();
+        server.stop().await;
     }
 }

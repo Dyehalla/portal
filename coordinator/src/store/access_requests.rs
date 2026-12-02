@@ -12,24 +12,14 @@ fn expire(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-type StoredRequest = (
-    String,
-    String,
-    String,
-    String,
-    bool,
-    bool,
-    u64,
-    u64,
-    Option<i64>,
-);
-
 fn read(db: &Connection, id: &str) -> Result<AccessRequest> {
-    let (source, target, tcp, status, terminal, files, created_at, expires_at, revision):
-        StoredRequest = db.query_row(
-        "SELECT source_id,target_id,tcp,status,terminal,files,created_at,expires_at,policy_revision FROM access_requests WHERE id=?",
-        [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get::<_, i64>(4)? != 0,r.get::<_, i64>(5)? != 0,counter(r,6)?,counter(r,7)?,r.get(8)?)))
-        .optional()?.ok_or_else(Error::not_found)?;
+    let (source, target, tcp, status, services, created_at, expires_at, revision) = db.query_row(
+        "SELECT source_id,target_id,tcp,status,services,created_at,expires_at,policy_revision FROM access_requests WHERE id=?",
+        [id], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get(3)?, r.get::<_, String>(4)?, counter(r, 5)?, counter(r, 6)?, r.get::<_, Option<i64>>(7)?,
+        )),
+    ).optional()?.ok_or_else(Error::not_found)?;
     let get_device = |id: &str| {
         db.query_row(
             &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id=? AND revoked=0"),
@@ -51,9 +41,10 @@ fn read(db: &Connection, id: &str) -> Result<AccessRequest> {
         source,
         target,
         requester_name,
-        tcp: serde_json::from_str(&tcp).map_err(|_| Error::internal())?,
-        terminal,
-        files,
+        permission: PeerPermissions {
+            tcp: serde_json::from_str(&tcp).map_err(|_| Error::internal())?,
+            services: serde_json::from_str(&services).map_err(|_| Error::internal())?,
+        },
         status,
         created_at,
         expires_at,
@@ -99,16 +90,19 @@ impl Store {
                 "edit permissions of your own device directly",
             ));
         }
-        let ports = validate::tcp_ports(request.tcp)?;
-        if ports.is_empty() && !request.terminal && !request.files {
+        let mut permission = request.permission;
+        permission.tcp = validate::tcp_ports(permission.tcp)?;
+        portal_net::validate::validate_service_ids(permission.services.iter().map(String::as_str))
+            .map_err(Error::bad_request)?;
+        if permission.is_empty() {
             return Err(Error::bad_request(
-                "request at least one TCP port or terminal access",
+                "request at least one TCP port or service",
             ));
         }
         let existing: Option<String> = tx.query_row("SELECT id FROM access_requests WHERE source_id=? AND target_id=? AND status='pending'", params![source.id,target.id], |r|r.get(0)).optional()?;
         if let Some(id) = existing {
             let old = read(&tx, &id)?;
-            if old.tcp != ports || old.terminal != request.terminal || old.files != request.files {
+            if old.permission != permission {
                 return Err(Error::conflict(
                     "a request for this device is already pending",
                 ));
@@ -122,7 +116,7 @@ impl Store {
             return Err(Error::conflict("access request limit reached"));
         }
         let id = format!("a_{}", credentials::random_hex(16));
-        tx.execute("INSERT INTO access_requests(id,source_id,target_id,tcp,terminal,files,status,created_at,expires_at) VALUES(?,?,?,?,?,?,'pending',?,?)", params![id,source.id,target.id,serde_json::to_string(&ports).map_err(|_|Error::internal())?,request.terminal,request.files,now(),now()+86400])?;
+        tx.execute("INSERT INTO access_requests(id,source_id,target_id,tcp,services,status,created_at,expires_at) VALUES(?,?,?,?,?,'pending',?,?)", params![id,source.id,target.id,serde_json::to_string(&permission.tcp).map_err(|_|Error::internal())?,serde_json::to_string(&permission.services).map_err(|_|Error::internal())?,now(),now()+86400])?;
         let result = read(&tx, &id)?;
         tx.commit()?;
         Ok(result)
@@ -151,22 +145,15 @@ impl Store {
             return Err(Error::conflict("request expired"));
         }
         let revision = if accept {
-            let current = policy::desired(&tx, &request.target.id)?;
-            let (base_revision, mut permissions) = match current {
-                Some(p) => (p.revision, p.permissions),
-                None => {
-                    let p = policy(&tx, &request.target.id)?;
-                    (p.revision, p.permissions)
-                }
-            };
+            let DesiredPolicy {
+                revision: base_revision,
+                mut permissions,
+                ..
+            } = policy::owner_policy(&tx, &request.target.id)?;
             let entry = permissions
                 .entry(request.source.public_key.clone())
                 .or_default();
-            entry.tcp.extend(&request.tcp);
-            entry.terminal |= request.terminal;
-            entry.files |= request.files;
-            entry.tcp.sort_unstable();
-            entry.tcp.dedup();
+            entry.merge(request.permission);
             Some(
                 policy::write_owner_policy(
                     &tx,

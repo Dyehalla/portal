@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::api::LocalApi;
-use crate::api::ManagementRequest;
 use crate::file_service::FileServiceSupervisor;
 use crate::managed::{Agent, ManagedState, Prepared};
+use crate::management::ManagementRequest;
 use crate::platform::{HostPlatform, LinuxPlatform};
 use crate::services::Services;
 use crate::terminal::TerminalSupervisor;
@@ -125,13 +125,7 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
     }
 
     let tun_name = options.tun_name.clone();
-    let mut services = Services::default();
-    if options.terminal.enabled {
-        services.register(TerminalSupervisor::new(options.terminal));
-    }
-    if options.files.enabled {
-        services.register(FileServiceSupervisor::new(options.files));
-    }
+    let services = Services::built_in(options.terminal, options.files);
     let runtime = Runtime {
         managed: None,
         web_setup: options.web_profile_file.is_some(),
@@ -307,7 +301,7 @@ impl Runtime {
         self.services.reconcile(&addresses);
         let running = self.services.running();
         if running != self.running_services {
-            let rules = policy::compile_with_service_ports(
+            let compiled = policy::compile_with_service_ports(
                 &state.map,
                 &state.local,
                 self.device.as_ref().expect("running device").public_key(),
@@ -318,7 +312,7 @@ impl Runtime {
             self.access_control
                 .as_ref()
                 .expect("managed access control")
-                .update(rules, state.deadline, |changed| {
+                .update(compiled.rules, state.deadline, |changed| {
                     if changed {
                         self.discard_peer_queues()?;
                     }
@@ -370,7 +364,7 @@ impl Runtime {
             .active_services(peer)
             .and_then(|ports| ports.get(id))
             .copied();
-        if !peer.outgoing.allows_service(id, port.unwrap_or(0)) {
+        if !peer.outgoing.allows_service(id) {
             return Err(Forbidden);
         }
         let port = port.ok_or(Unavailable)?;
@@ -417,6 +411,28 @@ impl Runtime {
         Ok(access)
     }
 
+    pub(crate) fn public_key(&self) -> Result<String, String> {
+        let device = self.device.as_ref().ok_or("runtime has stopped")?;
+        Ok(encode_hex(&device.public_key()))
+    }
+
+    fn peer_location(
+        &self,
+        key: &PeerKey,
+        peer: &PeerRecord,
+    ) -> (&'static str, Option<SocketAddr>) {
+        let path = self
+            .device
+            .as_ref()
+            .and_then(|device| device.peer_path(key).ok());
+        let state = match (&self.managed, path) {
+            (Some(network), _) if network.deadline <= Instant::now() => "offline",
+            (_, Some(path)) => path.state,
+            _ => "offline",
+        };
+        (state, path.and_then(|path| path.endpoint).or(peer.endpoint))
+    }
+
     pub(crate) fn snapshot(&self) -> Result<crate::snapshot::Snapshot, String> {
         use crate::snapshot;
         let device = self.device.as_ref().ok_or("runtime has stopped")?;
@@ -437,20 +453,25 @@ impl Runtime {
                 let remote = remotes
                     .as_ref()
                     .and_then(|peers| peers.get(public_key.as_str()).copied());
-                let incoming_tcp = self.managed.as_ref().map(|state| {
+                let (incoming_tcp, incoming_services) = if let Some(state) = &self.managed {
                     let local = state.local.get(&public_key);
-                    remote
-                        .map(|p| {
-                            p.incoming
-                                .tcp
-                                .iter()
-                                .copied()
-                                .filter(|port| local.is_some_and(|rule| rule.tcp.contains(port)))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                });
-                let path = device.peer_path(key).ok();
+                    let tcp = remote
+                        .into_iter()
+                        .flat_map(|peer| &peer.incoming.tcp)
+                        .copied()
+                        .filter(|port| local.is_some_and(|rule| rule.tcp.contains(port)))
+                        .collect();
+                    let services = remote
+                        .into_iter()
+                        .flat_map(|peer| &peer.incoming.services)
+                        .filter(|id| local.is_some_and(|rule| rule.allows_service(id)))
+                        .cloned()
+                        .collect();
+                    (Some(tcp), Some(services))
+                } else {
+                    (None, None)
+                };
+                let (path, endpoint) = self.peer_location(key, peer);
                 snapshot::Peer {
                     public_key: public_key.clone(),
                     device_id: remote.map(|p| p.device.id.clone()),
@@ -460,32 +481,22 @@ impl Runtime {
                             .as_ref()
                             .map(|state| p.device.owner_user_id == state.map.user.id)
                     }),
-                    endpoint: path.and_then(|p| p.endpoint).or(peer.endpoint),
+                    endpoint,
                     online: remote.map(|p| p.online),
-                    path: if self
-                        .managed
-                        .as_ref()
-                        .is_some_and(|s| s.deadline <= Instant::now())
-                    {
-                        "offline"
-                    } else {
-                        path.map(|p| p.state).unwrap_or("offline")
-                    },
+                    path,
                     allowed_ips: peer.allowed_ips.iter().map(ToString::to_string).collect(),
                     keepalive_seconds: peer.keepalive.map(|v| v.as_secs()),
                     incoming_tcp,
+                    incoming_services,
                     outgoing_tcp: self
                         .managed
                         .as_ref()
                         .map(|_| remote.map(|p| p.outgoing.tcp.clone()).unwrap_or_default()),
-                    terminal: self
-                        .managed
-                        .as_ref()
-                        .map(|_| remote.is_some_and(|p| p.outgoing.terminal)),
-                    files: self
-                        .managed
-                        .as_ref()
-                        .map(|_| remote.is_some_and(|p| p.outgoing.files)),
+                    outgoing_services: self.managed.as_ref().map(|_| {
+                        remote
+                            .map(|p| p.outgoing.services.clone())
+                            .unwrap_or_default()
+                    }),
                     services: remote
                         .and_then(|peer| self.managed.as_ref()?.active_services(peer))
                         .cloned()
@@ -504,6 +515,7 @@ impl Runtime {
                 .cmp(&b.name)
                 .then_with(|| a.public_key.cmp(&b.public_key))
         });
+        let now = Instant::now();
         Ok(snapshot::Snapshot {
             setup_available: self.web_setup,
             mode: if self.managed.is_some() {
@@ -528,11 +540,8 @@ impl Runtime {
                 policy_revision: state.map.policy.revision,
                 policy_pending: state.map.policy.permissions != state.local,
                 coordinator_connected: state.connected,
-                lease_active: state.deadline > Instant::now(),
-                lease_remaining_seconds: state
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs(),
+                lease_active: state.lease_active(now),
+                lease_remaining_seconds: state.lease_remaining_seconds(now),
             }),
             peers,
             services: self.service_inventory(),
@@ -543,25 +552,14 @@ impl Runtime {
                 timer_send_errors: stats.timer_send_errors,
                 udp_send_errors: stats.udp_send_errors,
             },
-            terminal: self.services.get::<TerminalSupervisor>().map(|terminal| {
-                snapshot::Terminal {
-                    enabled: true,
-                    port: terminal.listen_port(),
-                    user: terminal.user().to_owned(),
-                    status: terminal.status(),
-                    last_exit: terminal.last_exit().map(str::to_owned),
-                }
-            }),
+            terminal: self
+                .services
+                .get::<TerminalSupervisor>()
+                .map(TerminalSupervisor::snapshot),
             files: self
                 .services
                 .get::<FileServiceSupervisor>()
-                .map(|files| snapshot::FileService {
-                    enabled: true,
-                    port: files.listen_port(),
-                    read_only: files.read_only(),
-                    status: files.status(),
-                    last_error: files.last_error().map(str::to_owned),
-                }),
+                .map(FileServiceSupervisor::snapshot),
         })
     }
 
@@ -590,7 +588,7 @@ impl Runtime {
             })
             .map(|state| state.map_received_at)
             .unwrap_or_else(Instant::now);
-        let rules = match policy::compile_with_service_ports(
+        let compiled = match policy::compile_with_service_ports(
             &map,
             &local,
             key,
@@ -611,25 +609,24 @@ impl Runtime {
             .access_control
             .clone()
             .ok_or("managed access control unavailable")?;
-        let result = access.update(rules, deadline, |changed| {
+        let removed = self
+            .peers
+            .keys()
+            .copied()
+            .filter(|key| !compiled.rules.peers.contains_key(key))
+            .collect::<Vec<_>>();
+        let result = access.update(compiled.rules, deadline, |changed| {
             if changed {
                 // Holding the worker gate drains in-flight operations. Discard pending
                 // plaintext before enabling new grants, preserving authenticated sessions.
                 self.discard_peer_queues()?;
-                for key in self.peers.keys().copied().collect::<Vec<_>>() {
-                    let device = self.device.as_ref().expect("running device");
-                    if !map
-                        .peers
-                        .iter()
-                        .any(|peer| policy::public_key(&peer.device.public_key).ok() == Some(key))
-                    {
-                        device.remove_peer(&key).map_err(|e| e.to_string())?;
-                        self.peers.remove(&key);
-                    }
+                let device = self.device.as_ref().expect("running device");
+                for key in removed {
+                    device.remove_peer(&key).map_err(|e| e.to_string())?;
+                    self.peers.remove(&key);
                 }
             }
-            for peer in &map.peers {
-                let key = policy::public_key(&peer.device.public_key)?;
+            for (peer, key) in map.peers.iter().zip(compiled.peer_keys) {
                 self.upsert_peer(
                     key,
                     None,
@@ -674,6 +671,24 @@ impl Runtime {
             connected: true,
         });
         Ok(())
+    }
+
+    pub(crate) fn apply_local_policy(
+        &mut self,
+        permissions: Permissions,
+        cache_file: &std::path::Path,
+        desired_file: Option<&std::path::Path>,
+    ) -> Result<bool, String> {
+        let state = self.managed.as_ref().ok_or("managed state unavailable")?;
+        if permissions == state.local {
+            return Ok(false);
+        }
+        if let Some(path) = desired_file {
+            let bytes = serde_json::to_vec(&permissions).map_err(|e| e.to_string())?;
+            crate::private_file::write(path, &bytes, false)?;
+        }
+        self.apply_managed_map(state.map.clone(), permissions, state.deadline, cache_file)?;
+        Ok(true)
     }
 
     pub(crate) fn start_managed_probe(
@@ -832,6 +847,7 @@ impl Runtime {
             ManagementRequest::Status => {
                 let device = self.device.as_ref().expect("running device");
                 device.health().map_err(|error| error.to_string())?;
+                let now = Instant::now();
                 let terminal = self
                     .services
                     .get::<TerminalSupervisor>()
@@ -853,7 +869,7 @@ impl Runtime {
                     device.listen_addr(),
                     encode_hex(&device.public_key()),
                     self.peers.len(),
-                    self.managed.as_ref().map(|s| format!("mode=managed device={} network={} generation={} revision={} policy_revision={} policy_pending={} coordinator_connected={} lease_active={} lease_remaining_seconds={}", s.map.device.id, s.map.network_id, s.map.generation, s.map.revision, s.map.policy.revision, s.map.policy.permissions != s.local, s.connected, s.deadline > Instant::now(), s.deadline.saturating_duration_since(Instant::now()).as_secs())).unwrap_or_else(|| "mode=manual".into()),
+                    self.managed.as_ref().map(|s| format!("mode=managed device={} network={} generation={} revision={} policy_revision={} policy_pending={} coordinator_connected={} lease_active={} lease_remaining_seconds={}", s.map.device.id, s.map.network_id, s.map.generation, s.map.revision, s.map.policy.revision, s.map.policy.permissions != s.local, s.connected, s.lease_active(now), s.lease_remaining_seconds(now))).unwrap_or_else(|| "mode=manual".into()),
                     terminal
                 ))
             }
@@ -871,27 +887,12 @@ impl Runtime {
                                 .collect::<Vec<_>>()
                                 .join(",")
                         };
-                        let path = self
-                            .device
-                            .as_ref()
-                            .expect("running device")
-                            .peer_path(key)
-                            .ok();
-                        let state = if self
-                            .managed
-                            .as_ref()
-                            .is_some_and(|s| s.deadline <= Instant::now())
-                        {
-                            "offline"
-                        } else {
-                            path.map(|p| p.state).unwrap_or("offline")
-                        };
+                        let (state, endpoint) = self.peer_location(key, peer);
                         format!(
                             "{} path={} endpoint={} keepalive={} allowed_ips={}",
                             encode_hex(key),
                             state,
-                            path.and_then(|p| p.endpoint)
-                                .or(peer.endpoint)
+                            endpoint
                                 .map(|endpoint| endpoint.to_string())
                                 .unwrap_or_else(|| "-".into()),
                             peer.keepalive

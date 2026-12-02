@@ -20,11 +20,26 @@ use crate::runtime::Runtime;
 use crate::{ManagedConfig, SecretKey};
 
 #[derive(Serialize, Deserialize)]
-struct CredentialFile {
+pub(crate) struct CredentialFile {
     coordinator: String,
     device: Device,
     access_token: String,
 }
+impl CredentialFile {
+    pub(crate) fn from_registration(coordinator: String, reply: RegisteredDevice) -> Self {
+        Self {
+            coordinator,
+            device: reply.device,
+            access_token: reply.access_token,
+        }
+    }
+
+    pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
+        let bytes = Zeroizing::new(serde_json::to_vec(self).map_err(|error| error.to_string())?);
+        private_file::write(path, &bytes, true)
+    }
+}
+
 impl Drop for CredentialFile {
     fn drop(&mut self) {
         use zeroize::Zeroize;
@@ -69,13 +84,8 @@ pub(crate) async fn enroll(
     {
         return Err("coordinator returned another device identity".into());
     }
-    let credentials = CredentialFile {
-        coordinator: config.url,
-        device: reply.device,
-        access_token: reply.access_token,
-    };
-    let bytes = Zeroizing::new(serde_json::to_vec(&credentials).map_err(|e| e.to_string())?);
-    private_file::write(&config.credential_file, &bytes, true)?;
+    let credentials = CredentialFile::from_registration(config.url, reply);
+    credentials.save(&config.credential_file)?;
     Ok(format!(
         "enrolled device={} ipv4={} ipv6={}",
         credentials.device.id, credentials.device.ipv4, credentials.device.ipv6
@@ -110,10 +120,14 @@ impl Prepared {
             config.ca_file.as_deref(),
         )?;
         let previous = match private_file::read(&config.map_file, 4 * 1024 * 1024) {
-            Ok(bytes) => Some(
-                serde_json::from_slice::<NetworkMap>(&bytes)
-                    .map_err(|_| "invalid saved network map")?,
-            ),
+            Ok(bytes) => {
+                let map: NetworkMap =
+                    serde_json::from_slice(&bytes).map_err(|_| "invalid saved network map")?;
+                if map.protocol_version != PROTOCOL_VERSION {
+                    return Err("unsupported saved network map protocol version".into());
+                }
+                Some(map)
+            }
             Err(_) if !config.map_file.try_exists().map_err(|e| e.to_string())? => None,
             Err(e) => return Err(e),
         };
@@ -157,6 +171,14 @@ pub(crate) struct ManagedState {
 }
 
 impl ManagedState {
+    pub(crate) fn lease_active(&self, now: Instant) -> bool {
+        self.deadline > now
+    }
+
+    pub(crate) fn lease_remaining_seconds(&self, now: Instant) -> u64 {
+        self.deadline.saturating_duration_since(now).as_secs()
+    }
+
     pub(crate) fn active_services<'a>(&self, peer: &'a Peer) -> Option<&'a ServicePorts> {
         let report = peer.services.as_ref()?;
         let now = policy::coordinator_time(&self.map, self.map_received_at).ok()?;
@@ -370,33 +392,14 @@ impl Agent {
                 Ok(Some(desired)) => {
                     self.owner_managed.store(true, Ordering::Release);
                     let permissions = policy::normalize_permissions(desired.permissions)?;
-                    {
-                        // Read and apply under one runtime lock: a newer long poll must
-                        // not make this apply a no-op before we acknowledge the revision.
-                        let mut runtime = self
-                            .runtime
-                            .lock()
-                            .map_err(|_| "runtime state unavailable")?;
-                        let state = runtime
-                            .managed
-                            .as_ref()
-                            .ok_or("managed state unavailable")?;
-                        if state.local != permissions {
-                            let map = state.map.clone();
-                            let deadline = state.deadline;
-                            private_file::write(
-                                &self.config.policy_file,
-                                &serde_json::to_vec(&permissions).map_err(|e| e.to_string())?,
-                                false,
-                            )?;
-                            runtime.apply_managed_map(
-                                map,
-                                permissions,
-                                deadline,
-                                &self.config.map_file,
-                            )?;
-                        }
-                    }
+                    self.runtime
+                        .lock()
+                        .map_err(|_| "runtime state unavailable")?
+                        .apply_local_policy(
+                            permissions,
+                            &self.config.map_file,
+                            Some(&self.config.policy_file),
+                        )?;
                     if desired.applied_revision != desired.revision {
                         match self.client.acknowledge_policy(desired.revision).await {
                             Ok(_) => {
@@ -408,8 +411,7 @@ impl Agent {
                         }
                     }
                 }
-                // Compatibility: old coordinators keep the existing local policy mode.
-                Ok(None) | Err(ClientError::Http(404)) => {}
+                Ok(None) => {}
                 Err(e) => self.transient(&e)?,
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -423,12 +425,13 @@ impl Agent {
                 continue;
             }
             let local = read_policy(&self.config.policy_file)?;
-            let (map, old, deadline) = self.snapshot()?;
-            if local != old {
-                self.runtime
-                    .lock()
-                    .map_err(|_| "runtime state unavailable")?
-                    .apply_managed_map(map, local, deadline, &self.config.map_file)?;
+            let mut runtime = self
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state unavailable")?;
+            if !self.owner_managed.load(Ordering::Acquire)
+                && runtime.apply_local_policy(local, &self.config.map_file, None)?
+            {
                 self.changes.send_modify(|v| *v = v.wrapping_add(1));
             }
         }
@@ -603,10 +606,10 @@ impl Agent {
     async fn connect_inner(&self, peer_device_id: String) -> Result<String, String> {
         let (map, _, deadline) = self.snapshot()?;
         if deadline <= Instant::now()
-            || !map.peers.iter().any(|p| {
-                p.device.id == peer_device_id
-                    && (!p.outgoing.tcp.is_empty() || p.outgoing.terminal || p.outgoing.files)
-            })
+            || !map
+                .peers
+                .iter()
+                .any(|p| p.device.id == peer_device_id && !p.outgoing.is_empty())
         {
             return Err("peer is not authorized by the active network map".into());
         }
@@ -642,7 +645,7 @@ impl Agent {
                 if !state.map.peers.iter().any(|p| {
                     p.device.id == signal.peer.id
                         && p.device.public_key == signal.peer.public_key
-                        && (!p.outgoing.tcp.is_empty() || p.outgoing.terminal || p.outgoing.files)
+                        && !p.outgoing.is_empty()
                 }) {
                     return Err("peer access revoked".into());
                 }
@@ -720,27 +723,17 @@ fn read_policy(path: &Path) -> Result<Permissions, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portal_coordinator::{Coordinator, config::Config};
+    use crate::test_support::TestCoordinator;
 
     #[tokio::test]
     async fn real_https_enrollment_restart_trust_and_signaling_without_tun() {
-        let dir = tempfile::tempdir().unwrap();
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-            .unwrap();
-        let ca = dir.path().join("ca.pem");
-        let tls_key = dir.path().join("tls.key");
-        std::fs::write(&ca, cert.cert.pem()).unwrap();
-        std::fs::write(&tls_key, cert.key_pair.serialize_pem()).unwrap();
-        let config: Config = serde_json::from_value(serde_json::json!({"listen":"127.0.0.1:0", "state_dir":dir.path().join("server"), "tls":{"cert_file":ca,"key_file":tls_key}})).unwrap();
-        let server = Coordinator::open(config).await.unwrap();
-        let handle = axum_server::Handle::new();
-        let task = tokio::spawn(server.serve(handle.clone()));
-        let address = handle.listening().await.unwrap();
-        let url = format!("https://{address}");
-        let owner_file = dir.path().join("server/admin.token");
+        let server = TestCoordinator::start().await;
+        let url = &server.url;
+        let ca = &server.ca;
+        let owner_file = server.path().join("server/admin.token");
         let mut configs = Vec::new();
         for name in ["a", "b"] {
-            let state = dir.path().join(name);
+            let state = server.path().join(name);
             std::fs::create_dir(&state).unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -779,8 +772,7 @@ mod tests {
             key_hex(&key_a),
             PeerPermissions {
                 tcp: vec![443],
-                terminal: false,
-                files: false,
+                services: Default::default(),
             },
         )]);
         b.client
@@ -813,7 +805,7 @@ mod tests {
         let signal = connect.await.unwrap();
         policy::validate_signal(&signal, &map_a, &Permissions::new(), false).unwrap();
         let wrong = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let wrong_ca = dir.path().join("wrong.pem");
+        let wrong_ca = server.path().join("wrong.pem");
         std::fs::write(&wrong_ca, wrong.cert.pem()).unwrap();
         let creds: CredentialFile = serde_json::from_slice(
             &private_file::read(&configs[0].credential_file, 65536).unwrap(),
@@ -839,7 +831,6 @@ mod tests {
         assert_eq!(restarted.map.device.id, creds.device.id);
         drop(restarted);
         drop(b);
-        handle.shutdown();
-        task.await.unwrap().unwrap();
+        server.stop().await;
     }
 }

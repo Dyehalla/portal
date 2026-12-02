@@ -1,12 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct User {
@@ -72,12 +68,9 @@ pub struct IssuedToken {
 pub struct PeerPermissions {
     /// Allowed TCP destination ports on the device publishing this policy.
     pub tcp: Vec<u16>,
-    /// Permit the Portal SSH terminal service on the destination device.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub terminal: bool,
-    /// Permit the Portal file service on the destination device.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub files: bool,
+    /// Allowed service IDs on that same destination device.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub services: BTreeSet<String>,
 }
 
 pub type Permissions = BTreeMap<String, PeerPermissions>;
@@ -89,12 +82,24 @@ pub const SERVICE_TTL_SECONDS: u64 = 45;
 pub type ServicePorts = BTreeMap<String, u16>;
 
 impl PeerPermissions {
-    pub fn allows_service(&self, id: &str, port: u16) -> bool {
-        match id {
-            TERMINAL_SERVICE => self.terminal,
-            FILE_SERVICE => self.files,
-            _ => self.tcp.contains(&port),
-        }
+    pub fn is_empty(&self) -> bool {
+        self.tcp.is_empty() && self.services.is_empty()
+    }
+
+    pub fn allows_service(&self, id: &str) -> bool {
+        self.services.contains(id)
+    }
+
+    pub fn is_subset_of(&self, allowed: &Self) -> bool {
+        self.tcp.iter().all(|port| allowed.tcp.contains(port))
+            && self.services.is_subset(&allowed.services)
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.tcp.extend(other.tcp);
+        self.tcp.sort_unstable();
+        self.tcp.dedup();
+        self.services.extend(other.services);
     }
 }
 
@@ -209,16 +214,14 @@ mod tests {
             "b".into(),
             PeerPermissions {
                 tcp: vec![443],
-                terminal: false,
-                files: false,
+                services: Default::default(),
             },
         );
         permissions.insert(
             "a".into(),
             PeerPermissions {
                 tcp: vec![80],
-                terminal: false,
-                files: false,
+                services: Default::default(),
             },
         );
         assert_eq!(
@@ -228,23 +231,19 @@ mod tests {
     }
 
     #[test]
-    fn old_permissions_default_file_access_to_false() {
+    fn tcp_permissions_do_not_grant_services() {
         let permissions: PeerPermissions = serde_json::from_str(r#"{"tcp":[443]}"#).unwrap();
-        assert!(!permissions.files);
+        assert!(!permissions.allows_service(FILE_SERVICE));
     }
 }
 
-/// Human approval of TCP access; separate from automatic P2P rendezvous.
+/// Human approval of access; separate from automatic P2P rendezvous.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestAccess {
     pub source_device_id: String,
     pub target_device_id: String,
-    pub tcp: Vec<u16>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub terminal: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub files: bool,
+    pub permission: PeerPermissions,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,11 +256,7 @@ pub struct AccessRequest {
     pub source: Device,
     pub target: Device,
     pub requester_name: String,
-    pub tcp: Vec<u16>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub terminal: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub files: bool,
+    pub permission: PeerPermissions,
     pub status: String,
     pub created_at: u64,
     pub expires_at: u64,

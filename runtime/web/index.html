@@ -10,7 +10,7 @@
     <link rel="stylesheet" href="/xterm.css" />
     <script src="/map.js" defer></script>
     <script src="/xterm.js" defer></script>
-    <script src="/app.js" defer></script>
+    <script type="module" src="/app.js"></script>
   </head>
   <body>
     <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -343,7 +343,7 @@
           <h3>Запросить доступ у владельца</h3>
           <p class="scope-note">Запрос отправляется от этого устройства. Владелец сможет принять или отклонить его.</p>
           <label>TCP-порты на устройстве получателя<input id="request-ports" placeholder="22, 443, 8080" /></label>
-          <label class="service-option"><input id="request-files" type="checkbox" /> Разрешить File Explorer</label>
+          <fieldset id="request-services" class="service-options"><legend>Сервисы</legend></fieldset>
           <button id="request-access-submit" class="button primary" type="submit">Отправить запрос доступа</button>
           <p id="request-access-error" class="form-error" role="alert" hidden></p>
         </form>

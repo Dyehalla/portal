@@ -354,20 +354,13 @@ fn read_event(
     buffer: &mut [u8],
 ) -> io::Result<Option<ReceivedPacket>> {
     let received = match token {
-        EVENT_UDP4 => {
-            let Some(socket) = worker.udp_v4.as_ref() else {
-                return Ok(None);
+        EVENT_UDP4 | EVENT_UDP6 => {
+            let socket = if token == EVENT_UDP4 {
+                &worker.udp_v4
+            } else {
+                &worker.udp_v6
             };
-            match socket.recv_from(buffer) {
-                Ok((len, source)) => Some(ReceivedPacket {
-                    source: PacketSource::Udp(source),
-                    len,
-                }),
-                Err(error) => return classify_read_error(error),
-            }
-        }
-        EVENT_UDP6 => {
-            let Some(socket) = worker.udp_v6.as_ref() else {
+            let Some(socket) = socket else {
                 return Ok(None);
             };
             match socket.recv_from(buffer) {

@@ -6,6 +6,13 @@ use std::path::{Path, PathBuf};
 use portal::{AllowedIp, PeerKey};
 use zeroize::Zeroize;
 
+#[path = "file_service/config.rs"]
+mod file_service_config;
+#[path = "terminal/config.rs"]
+mod terminal_config;
+pub use file_service_config::FileServiceConfig;
+pub use terminal_config::TerminalConfig;
+
 /// Shared defaults for the CLI and file-based startup configuration.
 pub mod defaults {
     pub const CONFIG_FILE: &str = "/etc/portal/runtime.json";
@@ -43,63 +50,6 @@ pub struct RuntimeConfig {
     pub api_token_file: PathBuf,
     pub terminal: TerminalConfig,
     pub files: FileServiceConfig,
-}
-
-/// WebDAV file service configuration. The service is bound only to Portal virtual addresses.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct FileServiceConfig {
-    pub enabled: bool,
-    pub listen_port: u16,
-    pub root_dir: PathBuf,
-    pub user: String,
-    pub read_only: bool,
-    pub max_connections: u16,
-    pub idle_timeout_seconds: u32,
-    pub max_file_size: u64,
-}
-
-impl Default for FileServiceConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            listen_port: 2223,
-            root_dir: "/srv/portal-files".into(),
-            user: "portal-files".into(),
-            read_only: true,
-            max_connections: 4,
-            idle_timeout_seconds: 900,
-            max_file_size: 10 * 1024 * 1024 * 1024,
-        }
-    }
-}
-
-/// SSH terminal service configuration. The service is supervised by Portal and
-/// binds only to the virtual addresses assigned by the coordinator.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TerminalConfig {
-    pub enabled: bool,
-    pub listen_port: u16,
-    pub user: String,
-    pub authorized_keys_file: PathBuf,
-    pub host_key_dir: PathBuf,
-    pub max_sessions: u16,
-    pub idle_timeout_seconds: u32,
-}
-
-impl Default for TerminalConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            listen_port: 2222,
-            user: "portal".into(),
-            authorized_keys_file: "/etc/portal/authorized_keys".into(),
-            host_key_dir: "/etc/portal/ssh".into(),
-            max_sessions: 8,
-            idle_timeout_seconds: 900,
-        }
-    }
 }
 
 /// Persistent managed-mode configuration. Relative paths resolve beside this file.
@@ -209,31 +159,8 @@ impl FileConfig {
         if config.handshake_rate_limit == Some(0) {
             return Err("handshake_rate_limit must be greater than zero".into());
         }
-        if config.terminal.listen_port == 0
-            || config.terminal.max_sessions == 0
-            || config.terminal.max_sessions > 256
-            || config.terminal.idle_timeout_seconds == 0
-            || config.terminal.user.trim().is_empty()
-            || config.terminal.user.chars().any(char::is_control)
-        {
-            return Err("invalid terminal configuration".into());
-        }
-        if config.files.enabled
-            && (config.files.listen_port == 0
-                || config.files.max_connections == 0
-                || config.files.idle_timeout_seconds == 0
-                || config.files.max_file_size == 0
-                || config.files.root_dir.as_os_str().is_empty()
-                || !config.files.root_dir.is_absolute()
-                || config.files.user.trim().is_empty()
-                || config
-                    .files
-                    .user
-                    .chars()
-                    .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))))
-        {
-            return Err("invalid file service configuration".into());
-        }
+        config.terminal.validate()?;
+        config.files.validate()?;
         if config.coordinator.device_name.trim().is_empty()
             || config.coordinator.device_name.len() > 128
             || config.coordinator.device_name.chars().any(char::is_control)

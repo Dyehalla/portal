@@ -10,42 +10,22 @@ from pathlib import Path
 import subprocess
 import ssl
 import tempfile
-import time
 import urllib.error
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[2]
-assert os.geteuid() == 0 and Path('/proc/self/uid_map').read_text().split()[2] == '1', 'requires an isolated user, mount and network namespace'
-subprocess.run(['mount', '--make-rprivate', '/'], check=True)
-for directory in ['/etc', '/run']:
-    subprocess.run(['mount', '-t', 'tmpfs', '-o', 'mode=755', 'tmpfs', directory], check=True)
+from system_checks import BIN, enable_loopback, mount_private_system_paths, stop, wait_for
+
+mount_private_system_paths()
 Path('/etc/resolv.conf').write_text('nameserver 127.0.0.1\n')
-subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+enable_loopback()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 processes = []
 
 
 def wait(check, label):
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        try:
-            result = check()
-            if result:
-                print('PASS:', label, flush=True)
-                return result
-        except (OSError, ValueError, urllib.error.URLError):
-            pass
-        time.sleep(.1)
-    raise AssertionError(label)
-
-
-def stop(process):
-    process.terminate()
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+    result = wait_for(check, label, seconds=15)
+    print('PASS:', label, flush=True)
+    return result
 
 
 def api(path, body=None):
@@ -72,10 +52,10 @@ with tempfile.TemporaryDirectory(prefix='portal-web-network-') as directory:
     (state / 'server.json').write_text(json.dumps(config))
     try:
         with (state / 'server.log').open('wb') as server_log, (state / 'agent.log').open('ab') as agent_log:
-            server = subprocess.Popen([str(ROOT / 'target/debug/portal-coordinator'), '--config', str(state / 'server.json')], stdout=server_log, stderr=server_log)
+            server = subprocess.Popen([str(BIN / 'portal-coordinator'), '--config', str(state / 'server.json')], stdout=server_log, stderr=server_log)
             processes.append(server)
             wait(lambda: (state / 'server/admin.token').exists(), 'HTTPS coordinator started in isolated namespace')
-            agent = subprocess.Popen([str(ROOT / 'target/debug/portal'), 'start'], stdout=agent_log, stderr=agent_log)
+            agent = subprocess.Popen([str(BIN / 'portal'), 'start'], stdout=agent_log, stderr=agent_log)
             processes.append(agent)
             wait(lambda: api('snapshot')['setup_available'], 'unenrolled client serves panel with traffic closed')
             key = api('snapshot')['interface']['public_key']
@@ -90,8 +70,8 @@ with tempfile.TemporaryDirectory(prefix='portal-web-network-') as directory:
             user_token = api('account/token', {})['message']
             assert user_token.startswith('usr_') and user_token not in json.dumps(snapshot)
             device_id = account['devices'][0]['id']
-            stop(agent)
-            agent = subprocess.Popen([str(ROOT / 'target/debug/portal'), 'start'], stdout=agent_log, stderr=agent_log)
+            stop(agent, timeout=10)
+            agent = subprocess.Popen([str(BIN / 'portal'), 'start'], stdout=agent_log, stderr=agent_log)
             processes.append(agent)
             wait(lambda: api('snapshot')['mode'] == 'managed', 'saved profile restores VPN before browser login')
             assert api('snapshot')['interface']['public_key'] == key
@@ -110,13 +90,13 @@ with tempfile.TemporaryDirectory(prefix='portal-web-network-') as directory:
                 request = urllib.request.Request('https://127.0.0.1:8443/api/v1/' + path, data=json.dumps(body).encode() if body is not None else None, headers=headers)
                 return json.load(remote.open(request, timeout=10))
             colleague = coordinator('users', body={'name':'colleague'})
-            generated = subprocess.check_output([str(ROOT / 'target/debug/portal'), 'keygen', '--private-key-file', str(state / 'foreign.key')], text=True)
+            generated = subprocess.check_output([str(BIN / 'portal'), 'keygen', '--private-key-file', str(state / 'foreign.key')], text=True)
             foreign_key = generated.split('public key: ')[1].strip()
             foreign = coordinator('devices', colleague['access_token'], {'name':'foreign-device','public_key':foreign_key})
             common = api('account')['devices']
             assert len(common) == 2 and any(d['id'] == foreign['device']['id'] for d in common)
             assert api('snapshot')['peers'] == [], 'visibility must not grant access'
-            body = {'source_device_id':foreign['device']['id'],'target_device_id':device_id,'tcp':[443]}
+            body = {'source_device_id':foreign['device']['id'],'target_device_id':device_id,'permission':{'tcp':[443]}}
             pending = coordinator('access-requests', colleague['access_token'], body)
             inbox = api('account')['access_requests']
             assert any(r['id'] == pending['id'] and r['status'] == 'pending' for r in inbox)
@@ -127,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix='portal-web-network-') as directory:
             wait(lambda: api('account/device', {'operation':'policy','device_id':device_id})['applied_revision'] == accepted['policy_revision'], 'accepted access request reaches the real destination agent and is acknowledged')
             foreign_map = coordinator('network-map', foreign['access_token'])
             assert foreign_map['peers'][0]['outgoing']['tcp'] == [443]
-            outgoing = api('account/device', {'operation':'request_access','source_device_id':device_id,'target_device_id':foreign['device']['id'],'tcp':[22]})
+            outgoing = api('account/device', {'operation':'request_access','source_device_id':device_id,'target_device_id':foreign['device']['id'],'permission':{'tcp':[22]}})
             assert any(r['id'] == outgoing['id'] for r in coordinator('access-requests', colleague['access_token']))
             print('PASS: common registry, incoming decline/accept and outgoing access requests through local API and real HTTPS', flush=True)
             api('account/device', {'operation': 'revoke', 'device_id': device_id})
@@ -141,5 +121,4 @@ with tempfile.TemporaryDirectory(prefix='portal-web-network-') as directory:
         raise
     finally:
         for process in reversed(processes):
-            if process.poll() is None:
-                stop(process)
+            stop(process, timeout=10)

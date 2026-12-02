@@ -19,7 +19,21 @@ pub(crate) struct TerminalSupervisor {
     ready: bool,
 }
 
+pub(crate) fn register(services: &mut crate::services::Services, config: TerminalConfig) {
+    if config.enabled {
+        services.register(TerminalSupervisor::new(config));
+    }
+}
+
 impl TerminalSupervisor {
+    pub(crate) fn snapshot(&self) -> crate::snapshot::Terminal {
+        crate::snapshot::Terminal {
+            service: self.snapshot_status(),
+            user: self.user().to_owned(),
+            last_exit: self.last_exit().map(str::to_owned),
+        }
+    }
+
     pub(crate) fn new(config: TerminalConfig) -> Self {
         let config_file = config.host_key_dir.join("sshd_config");
         Self {
@@ -232,6 +246,10 @@ impl NetworkService for TerminalSupervisor {
         self.ready
     }
 
+    fn status(&self) -> &'static str {
+        TerminalSupervisor::status(self)
+    }
+
     fn reconcile(&mut self, addresses: &[IpAddr]) -> Result<(), String> {
         let result = self.run(addresses);
         if let Err(error) = &result {
@@ -246,13 +264,16 @@ impl NetworkService for TerminalSupervisor {
     }
 }
 
-fn validate_user(user: &str) -> Result<(), String> {
-    if user.is_empty()
-        || user.len() > 32
-        || user
+pub(crate) fn valid_user_name(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 32
+        && user
             .bytes()
-            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
-    {
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+fn validate_user(user: &str) -> Result<(), String> {
+    if !valid_user_name(user) {
         return Err("terminal user must be a simple system account name".into());
     }
     let status = Command::new("id")
@@ -266,3 +287,5 @@ fn validate_user(user: &str) -> Result<(), String> {
 }
 
 pub(crate) mod session;
+
+pub(crate) mod api;

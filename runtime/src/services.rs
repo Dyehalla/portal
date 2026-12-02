@@ -8,6 +8,14 @@ use portal_net::model::ServicePorts;
 pub(crate) trait NetworkService: Any + Send {
     fn id(&self) -> &'static str;
     fn port(&self) -> u16;
+    fn status(&self) -> &'static str;
+    fn snapshot_status(&self) -> crate::snapshot::ServiceStatus {
+        crate::snapshot::ServiceStatus {
+            enabled: true,
+            port: self.port(),
+            status: self.status(),
+        }
+    }
     fn ready(&self) -> bool;
     fn reconcile(&mut self, addresses: &[IpAddr]) -> Result<(), String>;
     fn stop(&mut self) -> Result<(), String>;
@@ -23,6 +31,16 @@ struct Service {
 }
 
 impl Services {
+    pub(crate) fn built_in(
+        terminal: crate::TerminalConfig,
+        files: crate::FileServiceConfig,
+    ) -> Self {
+        let mut services = Self::default();
+        crate::terminal::register(&mut services, terminal);
+        crate::file_service::register(&mut services, files);
+        services
+    }
+
     pub(crate) fn register(&mut self, supervisor: impl NetworkService) {
         self.0.push(Service {
             supervisor: Box::new(supervisor),
@@ -75,4 +93,12 @@ impl Services {
             .filter_map(|service| service.supervisor.stop().err())
             .collect()
     }
+}
+
+pub(crate) fn protected_routes() -> axum::Router<crate::api::ApiState> {
+    crate::terminal::api::protected_routes().merge(crate::file_service::api::routes())
+}
+
+pub(crate) fn public_routes() -> axum::Router<crate::api::ApiState> {
+    crate::terminal::api::public_routes().merge(crate::file_service::api::public_routes())
 }
