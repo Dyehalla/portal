@@ -103,8 +103,12 @@ The default API is 127.0.0.1:51821 and its token file is /run/portal.token."
         {
             return Err("terminal access is not granted for this device".into());
         }
-        if peer.get("path").and_then(|v| v.as_str()) == Some("offline") {
-            return Err("target device has no available direct path".into());
+        if !matches!(
+            peer.get("path").and_then(|v| v.as_str()),
+            Some("direct" | "relayed")
+        ) || snapshot["network"]["lease_active"] != true
+        {
+            return Err("target device has no confirmed path".into());
         }
         let port = peer
             .get("services")

@@ -4,6 +4,9 @@ use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(90);
 const ROUND: Duration = Duration::from_secs(15);
+const RELAY_FRESH: Duration = Duration::from_secs(15);
+const CHECK_DIRECT: Duration = Duration::from_secs(8);
+const CHECK_RELAY: Duration = Duration::from_secs(5);
 const BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +21,12 @@ pub(crate) struct DirectPath {
     verified: Option<(SocketAddr, Instant)>,
     round: Option<Instant>,
     next: Option<Instant>,
+    direct_checked: Option<Instant>,
+    direct_attempted: bool,
+    direct_probe_sent: Option<Instant>,
+    direct_response: Option<(SocketAddr, u32, Instant)>,
+    relay_verified: Option<Instant>,
+    relay_next: Option<Instant>,
 }
 
 impl DirectPath {
@@ -26,6 +35,7 @@ impl DirectPath {
             self.candidates = candidates;
             self.round = None;
             self.next = Some(now);
+            self.direct_attempted = false;
         }
     }
 
@@ -39,6 +49,106 @@ impl DirectPath {
         self.verified = Some((source, now));
         self.round = None;
         self.next = Some(now + FRESH);
+        self.direct_attempted = true;
+    }
+
+    pub fn direct_fresh(&self, now: Instant, using_relay: bool) -> bool {
+        let freshness = if using_relay { RELAY_FRESH } else { FRESH };
+        self.verified
+            .is_some_and(|(_, last)| now.duration_since(last) < freshness)
+    }
+
+    pub fn direct_response(&mut self, source: SocketAddr, index: u32, now: Instant) {
+        self.direct_response = Some((source, index, now + Duration::from_secs(5)));
+    }
+
+    pub fn direct_ack(&self, source: SocketAddr, index: Option<u32>, now: Instant) -> bool {
+        self.direct_response
+            .is_some_and(|(address, response_index, until)| {
+                now < until && source == address && index == Some(response_index)
+            })
+    }
+
+    pub fn relay_received(&mut self, now: Instant) {
+        self.relay_verified = Some(now);
+    }
+
+    pub fn relay_fresh(&self, now: Instant, registration: Instant) -> bool {
+        self.relay_verified
+            .is_some_and(|last| last >= registration && now.duration_since(last) < RELAY_FRESH)
+    }
+
+    pub fn relay_probe(&mut self, now: Instant, registration: Instant) -> bool {
+        let direct_round_done = self.direct_attempted && self.round.is_none()
+            || self.verified.is_some()
+            || self.candidates.is_empty();
+        if self.direct_fresh(now, true)
+            || !direct_round_done
+            || self
+                .direct_probe_sent
+                .is_some_and(|sent| now.duration_since(sent) < Duration::from_secs(2))
+            || self.relay_next.is_some_and(|next| next > now)
+            || self
+                .relay_verified
+                .is_some_and(|last| last >= registration && now.duration_since(last) < CHECK_RELAY)
+        {
+            return false;
+        }
+        self.relay_next = Some(now + CHECK_RELAY);
+        true
+    }
+
+    pub fn probes_with_relay(&mut self, now: Instant) -> Vec<SocketAddr> {
+        if let Some((verified, last)) = self.verified
+            && now.duration_since(last) >= CHECK_DIRECT
+            && self
+                .direct_checked
+                .is_none_or(|sent| now.duration_since(sent) >= CHECK_DIRECT)
+            && (self.direct_fresh(now, true) || self.next.is_some_and(|next| next > now + BACKOFF))
+        {
+            self.direct_checked = Some(now);
+            self.next = Some(now + CHECK_DIRECT);
+            self.direct_probe_sent = Some(now);
+            return vec![verified];
+        }
+        let probes = self.probe_candidates(now, true);
+        if !probes.is_empty() {
+            self.direct_probe_sent = Some(now);
+        }
+        probes
+    }
+
+    pub fn selected(
+        &self,
+        now: Instant,
+        configured: bool,
+        relay: Option<(SocketAddr, Instant)>,
+    ) -> PeerPath {
+        if configured {
+            if self.direct_fresh(now, true) {
+                return PeerPath {
+                    state: "direct",
+                    endpoint: self.verified.map(|(addr, _)| addr),
+                };
+            }
+            if let Some((endpoint, registration)) = relay
+                && self.relay_fresh(now, registration)
+            {
+                return PeerPath {
+                    state: "relayed",
+                    endpoint: Some(endpoint),
+                };
+            }
+            return PeerPath {
+                state: if self.round.is_some() || relay.is_some() {
+                    "probing"
+                } else {
+                    "offline"
+                },
+                endpoint: None,
+            };
+        }
+        self.snapshot(now)
     }
 
     pub fn snapshot(&self, now: Instant) -> PeerPath {
@@ -61,7 +171,13 @@ impl DirectPath {
     }
 
     pub fn probes(&mut self, now: Instant) -> Vec<SocketAddr> {
-        if self.candidates.is_empty() || self.next.is_some_and(|next| now < next) {
+        self.probe_candidates(now, false)
+    }
+
+    fn probe_candidates(&mut self, now: Instant, use_verified: bool) -> Vec<SocketAddr> {
+        if self.candidates.is_empty() && !(use_verified && self.verified.is_some())
+            || self.next.is_some_and(|next| now < next)
+        {
             return Vec::new();
         }
         if self
@@ -73,6 +189,7 @@ impl DirectPath {
             return Vec::new();
         }
         self.round.get_or_insert(now);
+        self.direct_attempted = true;
         self.next = Some(now + Duration::from_secs(5));
         let mut candidates = self.candidates.clone();
         if let Some((endpoint, _)) = self.verified

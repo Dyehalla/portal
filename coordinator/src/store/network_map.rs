@@ -4,7 +4,7 @@ const PRESENCE_TIMEOUT_SECONDS: u64 = 90;
 
 impl Store {
     pub fn publish_services(&mut self, credential: Credential, ports: ServicePorts) -> Result<()> {
-        portal_net::policy::validate_service_ports(&ports).map_err(Error::bad_request)?;
+        portal_net::validate::validate_service_ports(&ports).map_err(Error::bad_request)?;
         let own = authenticated_device(&self.connection, credential)?;
         let timestamp = now() as u64;
         // Live state belongs to this coordinator process and is never restored from disk.
@@ -13,6 +13,13 @@ impl Store {
         let previous = self.services.get(&own.id);
         if previous.map(|report| &report.ports) != (!ports.is_empty()).then_some(&ports) {
             bump(&self.connection)?;
+        }
+        if let Some(relay) = &self.relay {
+            relay.lock().advertise(
+                own.public_key.clone(),
+                ports.clone(),
+                std::time::Instant::now() + Duration::from_secs(SERVICE_TTL_SECONDS),
+            );
         }
         if ports.is_empty() {
             self.services.remove(&own.id);
@@ -32,7 +39,7 @@ impl Store {
         &mut self,
         credential: Credential,
         lease_seconds: u64,
-    ) -> Result<NetworkMap> {
+    ) -> Result<(NetworkMap, std::time::Instant)> {
         let tx = self.connection.transaction()?;
         let own = authenticated_device(&tx, credential)?;
         let timestamp = now() as u64;
@@ -97,18 +104,22 @@ impl Store {
         )?;
         let generated_at = now() as u64;
         tx.commit()?;
-        Ok(NetworkMap {
-            protocol_version: PROTOCOL_VERSION,
-            network_id,
-            generation,
-            revision,
-            stun: None,
-            generated_at,
-            expires_at: generated_at + lease_seconds,
-            user: owner,
-            device: own,
-            policy: own_policy,
-            peers,
-        })
+        Ok((
+            NetworkMap {
+                protocol_version: PROTOCOL_VERSION,
+                network_id,
+                generation,
+                revision,
+                stun: None,
+                relay: None,
+                generated_at,
+                expires_at: generated_at + lease_seconds,
+                user: owner,
+                device: own,
+                policy: own_policy,
+                peers,
+            },
+            std::time::Instant::now() + Duration::from_secs(lease_seconds),
+        ))
     }
 }

@@ -56,7 +56,7 @@ async function api(path, body, credential = token) {
   requests.add(controller);
   const timer = setTimeout(
     () => controller.abort(),
-    body?.operation === "connect" || path.startsWith("account") || path === "terminal/session" ? 40000 : 8000,
+    body?.operation === "connect" || path === "terminal/session" ? 50000 : path.startsWith("account") ? 40000 : 8000,
   );
   try {
     const headers = { Authorization: `Bearer ${credential}` };
@@ -418,6 +418,7 @@ function pathLabel(peer) {
   return (
     {
       direct: "Прямой путь",
+      relayed: "Через UDP-реле",
       probing: "Проверяем путь",
       offline: "Путь не подтверждён",
     }[peer.path] || "Путь не подтверждён"
@@ -555,9 +556,9 @@ function renderConnection() {
   const peer = selectedPeer();
   const managed = snapshot.mode === "managed";
   const pending = peer && connecting.has(peer.public_key);
-  const direct =
-    peer?.path === "direct" && snapshot.healthy && !expired() && !stale;
-  $("connection-card").classList.toggle("connected", !!direct);
+  const connected =
+    ["direct", "relayed"].includes(peer?.path) && snapshot.healthy && !expired() && !stale;
+  $("connection-card").classList.toggle("connected", !!connected);
   $("connection-card").classList.toggle(
     "error",
     stale || expired() || !snapshot.healthy,
@@ -567,8 +568,8 @@ function renderConnection() {
     : peer
       ? pathLabel(peer)
       : "Текущее устройство";
-  $("connection-title").textContent = direct
-    ? "Прямое соединение установлено."
+  $("connection-title").textContent = connected
+    ? (peer.path === "relayed" ? "Соединение через реле установлено." : "Прямое соединение установлено.")
     : pending
       ? "Проверяем соединение."
       : peer
@@ -590,14 +591,14 @@ function renderConnection() {
               ? (peer.incoming_tcp?.length || peer.incoming_services?.length)
                 ? "Разрешены только входящие соединения."
                 : "Для этого устройства нет разрешённого исходящего доступа."
-              : direct
-                ? "Локальный агент подтвердил прямой путь. Доступны разрешённые порты и работающие сервисы."
+              : connected
+                ? "Доступны разрешённые порты и работающие сервисы."
                 : "Запрос будет отправлен от этого устройства. Получатель ответит автоматически при действующем разрешении.";
   if (stale) caption = "Агент не отвечает. Показаны последние полученные данные.";
   else if (expired()) caption = "Срок карты сети истёк. Дождитесь обновления карты координатором.";
   if (
     !pending &&
-    !direct &&
+    !connected &&
     canConnect(peer) &&
     connectErrors.has(peer.public_key)
   )
@@ -613,7 +614,7 @@ function renderConnection() {
     element(
       "span",
       "",
-      pending ? "Проверка…" : direct ? "Проверить соединение" : "Подключиться с этого устройства",
+      pending ? "Проверка…" : connected ? "Проверить соединение" : "Подключиться с этого устройства",
     ),
   );
   $("selected-access").textContent = peer ? accessLabel(peer) : "";
@@ -726,6 +727,13 @@ function renderDiagnostics() {
           ["ID устройства", network.device_id],
           ["ID сети", network.network_id],
           ["Ревизия карты", network.revision],
+          ...(network.relay
+            ? [["UDP-реле", {
+                registered: "UDP-адрес подтверждён",
+                registering: "Проверяем доступность",
+                mtu_probe_failed: "Пакет 1441 байт не прошёл проверку MTU",
+              }[network.relay] || network.relay]]
+            : []),
         ]
       : [["TCP-разрешения", "TCP ACL Portal не применяются"]]),
   ]);
@@ -844,12 +852,14 @@ $("connect").addEventListener("click", async () => {
   connectErrors.delete(key);
   renderConnection();
   try {
-    await api("command", {
+    const result = await api("command", {
       operation: "connect",
       peer_device_id: peer.device_id,
     });
     if (current !== session) return;
-    toast("Прямое P2P-соединение установлено и проверено.");
+    toast(result.message.includes("path=relayed")
+      ? "Соединение через UDP-реле установлено."
+      : "Прямое соединение установлено.");
   } catch (error) {
     if (current !== session) return;
     if (error.status === 401) {

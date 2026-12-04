@@ -182,7 +182,7 @@ impl CoordinatorClient {
         Ok(bytes)
     }
 
-    /// Host from the authenticated HTTPS origin, for automatic STUN discovery.
+    /// Host from the authenticated HTTPS origin, for automatic STUN and relay discovery.
     pub fn coordinator_host(&self) -> String {
         self.base
             .host_str()
@@ -371,6 +371,11 @@ impl CoordinatorClient {
             None::<&()>,
         )
         .await
+    }
+
+    pub async fn relay_session(&self) -> Result<relay_protocol::Session, ClientError> {
+        self.request(Method::POST, "/api/v1/relay/session", None::<&()>)
+            .await
     }
 
     pub async fn connect(&self, peer_device_id: String) -> Result<ConnectionInfo, ClientError> {

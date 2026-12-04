@@ -4,7 +4,9 @@
 Build with cargo build --workspace, then run:
   unshare --user --map-root-user --net python3 runtime/scripts/check-managed.py
 Requires Linux user namespaces, iproute2, nsenter, openssl and Python 3.
-Set PORTAL_TEST_NAT=1 to also exercise STUN and a stateful NAT (requires nft).
+Set PORTAL_TEST_NAT=1 to exercise STUN and a stateful NAT.
+Set PORTAL_TEST_RELAY=1 to exercise relay fallback, recovery and ACLs.
+Both options require nft.
 """
 import json
 import os
@@ -50,7 +52,7 @@ def command(config, operation, **values):
     code = """import json,sys,urllib.request,urllib.error,pathlib
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 request=urllib.request.Request('http://127.0.0.1:51821/api/v1/command',sys.argv[2].encode(),headers={'Authorization':'Bearer '+pathlib.Path(sys.argv[1]).read_text().strip(),'Content-Type':'application/json'})
-try:print(opener.open(request,timeout=32).read().decode())
+try:print(opener.open(request,timeout=50).read().decode())
 except urllib.error.HTTPError as error:sys.exit(error.read().decode())
 """
     return json.loads(run("python3", "-c", code, config["api_token_file"], body, prefix=config.get("_namespace", ())))["message"]
@@ -93,11 +95,11 @@ def check_remote_services(client, device_id, port, shared):
 
     url = f"{base}/files/{device_id}/"
     listing = urllib.request.Request(url, headers=dict(headers, Depth="1"), method="PROPFIND")
-    with opener.open(listing, timeout=35) as response:
+    with opener.open(listing, timeout=50) as response:
         assert response.status == 207
         assert b"/shared.txt" in response.read()
     download = urllib.request.Request(url + "shared.txt", headers=headers)
-    with opener.open(download, timeout=35) as response:
+    with opener.open(download, timeout=50) as response:
         assert response.read() == b"Portal WebDAV\n"
 
     stopped = shared.with_name("shared-offline")
@@ -113,7 +115,7 @@ def check_remote_services(client, device_id, port, shared):
     finally:
         stopped.rename(shared)
     wait_for(lambda: files_port() == port, "file service announcement after recovery")
-    with opener.open(download, timeout=35) as response:
+    with opener.open(download, timeout=50) as response:
         assert response.read() == b"Portal WebDAV\n"
 
 
@@ -199,7 +201,114 @@ def setup_nat(directory, namespace):
 }
 """
     subprocess.run([*gateway_ns, "nft", "-f", "-"], input=rules, text=True, check=True)
+    return gateway_ns
 
+
+
+def coordinator_namespace(directory):
+    process = spawn("relay-namespace", ["unshare", "--net", "sleep", "infinity"], directory)
+    prefix = ("nsenter", "--target", str(process.pid), "--net", "--")
+    wait_for(lambda: Path(f"/proc/{process.pid}/ns/net").readlink() != Path("/proc/self/ns/net").readlink(), "coordinator namespace")
+    run("ip", "link", "add", "pc", "type", "veth", "peer", "name", "co")
+    run("ip", "link", "set", "co", "netns", process.pid)
+    run("ip", "addr", "add", "198.51.100.1/24", "dev", "pc")
+    run("ip", "link", "set", "pc", "up")
+    run("ip", "link", "set", "lo", "up", prefix=prefix)
+    run("ip", "addr", "add", "198.51.100.2/24", "dev", "co", prefix=prefix)
+    run("ip", "link", "set", "co", "up", prefix=prefix)
+    run("ip", "route", "add", "192.0.2.0/24", "via", "198.51.100.1", prefix=prefix)
+    run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+    return prefix
+
+
+def block_direct():
+    subprocess.run(["nft", "-f", "-"], input="""table inet portal_block {
+ chain input { type filter hook input priority -10; policy accept; iifname "pa" udp dport 51820 drop; }
+ chain output { type filter hook output priority -10; policy accept; oifname "pa" udp sport 51820 drop; }
+}
+""", text=True, check=True)
+
+
+def unblock_direct():
+    run("nft", "delete", "table", "inet", "portal_block")
+
+
+def agent_snapshot(config):
+    code = """import json,pathlib,sys,urllib.request
+token = pathlib.Path(sys.argv[1]).read_text().strip()
+request = urllib.request.Request('http://127.0.0.1:51821/api/v1/snapshot',
+                                 headers={'Authorization': 'Bearer ' + token})
+with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as response:
+    print(response.read().decode())
+"""
+    return json.loads(run("python3", "-c", code, config["api_token_file"], prefix=config.get("_namespace", ())))
+
+
+def check_relay_mtu(target, namespaces):
+    def fragments(prefix):
+        rows = [line.split()[1:] for line in run("cat", "/proc/net/snmp", prefix=prefix).splitlines()
+                if line.startswith("Ip:")]
+        return dict(zip(*rows))["FragCreates"]
+
+    initial = [fragments(prefix) for prefix in namespaces]
+    payload = bytes(range(256)) * 128
+    for family in ("ipv4", "ipv6"):
+        with socket.create_connection((target[family], 8080), timeout=5) as connection:
+            connection.sendall(payload)
+            received = bytearray()
+            while len(received) < len(payload):
+                chunk = connection.recv(len(payload) - len(received))
+                assert chunk
+                received.extend(chunk)
+            assert received == payload
+    assert [fragments(prefix) for prefix in namespaces] == initial
+    print("PASS: IPv4 and IPv6 TCP transfers used the relay without outer IPv4 fragmentation", flush=True)
+
+
+def check_partial_revocation(config, target, policy_file, grant, source_key):
+    def ports():
+        return next(peer["outgoing_tcp"] for peer in agent_snapshot(config)["peers"]
+                    if peer["device_id"] == target["id"])
+
+    expanded = {source_key: dict(grant[source_key], tcp=[8080, 8081])}
+    write_json(policy_file, expanded)
+    wait_for(lambda: ports() == [8080, 8081], "temporary TCP grant through relay")
+    with echo(target["ipv4"]) as live, echo(target["ipv4"], 8081) as withdrawn:
+        write_json(policy_file, grant)
+        wait_for(lambda: ports() == [8080], "partial relay policy revocation")
+        assert denied(target["ipv4"], 8081, connection=withdrawn)
+        echo(target["ipv4"], connection=live)
+    print("PASS: withdrawing one TCP grant closes its flow and preserves the other open socket", flush=True)
+
+
+def check_relay_outage(config, target, server_namespace, health):
+    with echo(target["ipv4"]) as live:
+        subprocess.run([*server_namespace, "nft", "-f", "-"], input="""table inet portal_relay_outage {
+ chain input { type filter hook input priority -10; policy accept; udp dport 3479 drop; }
+}
+""", text=True, check=True)
+        try:
+            wait_for(lambda: "path=relayed" not in command(config, "list"), "detect lost relay", seconds=25)
+            snapshot = agent_snapshot(config)
+            assert snapshot["network"]["lease_active"] and snapshot["network"]["coordinator_connected"]
+            assert health()["status"] == "ok"
+        finally:
+            run("nft", "delete", "table", "inet", "portal_relay_outage", prefix=server_namespace)
+        wait_for(lambda: "path=relayed" in command(config, "list"), "recover UDP relay", seconds=25)
+        echo(target["ipv4"], connection=live)
+    print("PASS: UDP-only outage expires the relay path while HTTPS remains up, and the same TCP socket recovers", flush=True)
+
+
+def check_switching(config, target):
+    with echo(target["ipv4"]) as live4, echo(target["ipv6"]) as live6:
+        for path, change in [("direct", unblock_direct), ("relayed", block_direct)]:
+            started = time.monotonic()
+            change()
+            wait_for(lambda: f"path={path}" in command(config, "list"), f"switch to {path}", seconds=45)
+            elapsed = time.monotonic() - started
+            echo(target["ipv4"], connection=live4)
+            echo(target["ipv6"], connection=live6)
+            print(f"PASS: existing IPv4 and IPv6 TCP sockets survived the switch to {path} in {elapsed:.2f} s", flush=True)
 
 
 def main(directory):
@@ -217,17 +326,27 @@ def main(directory):
     run("ip", "link", "set", "pb", "up", prefix=namespace)
     nat = os.environ.get("PORTAL_TEST_NAT") == "1"
     if nat:
-        setup_nat(directory, namespace)
+        gateway_namespace = setup_nat(directory, namespace)
+    relay = os.environ.get("PORTAL_TEST_RELAY") == "1"
+    server_namespace = coordinator_namespace(directory) if relay else ()
+    server_ip = "198.51.100.2" if relay else "192.0.2.1"
+    if relay:
+        run("ip", "route", "add", "198.51.100.0/24", "via", "192.0.2.1",
+            prefix=gateway_namespace if nat else namespace)
+    origin = f"https://{server_ip}:8443"
 
-    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=portal-test", "-addext", "subjectAltName=IP:192.0.2.1", "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", directory / "tls.key", "-out", directory / "tls.pem")
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=portal-test", "-addext", f"subjectAltName=IP:{server_ip}", "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", directory / "tls.key", "-out", directory / "tls.pem")
     coordinator_config = directory / "coordinator.json"
-    write_json(coordinator_config, {"listen": "0.0.0.0:8443", "state_dir": str(directory / "coordinator"), "lease_seconds": 30, "tls": {"cert_file": str(directory / "tls.pem"), "key_file": str(directory / "tls.key")}})
+    server_config = {"listen": "0.0.0.0:8443", "state_dir": str(directory / "coordinator"), "lease_seconds": 30, "tls": {"cert_file": str(directory / "tls.pem"), "key_file": str(directory / "tls.key")}}
+    if relay:
+        server_config["relay"] = {"enabled": True}
+    write_json(coordinator_config, server_config)
     coordinator_args = [BIN / "portal-coordinator", "--config", coordinator_config]
-    coordinator = spawn("coordinator", coordinator_args, directory)
+    coordinator = spawn("coordinator", coordinator_args, directory, prefix=server_namespace)
     wait_for(lambda: (directory / "coordinator/admin.token").exists(), "coordinator bootstrap")
     context = ssl.create_default_context(cafile=str(directory / "tls.pem"))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
-    wait_for(lambda: opener.open("https://192.0.2.1:8443/health", timeout=1).status == 200, "HTTPS coordinator listener")
+    wait_for(lambda: opener.open(origin + "/health", timeout=1).status == 200, "HTTPS coordinator listener")
     owner_token = directory / "coordinator/admin.token"
     configs = []
     for name, endpoint in [("a", "192.0.2.1:51820"), ("b", "192.0.2.2:51820")]:
@@ -235,7 +354,7 @@ def main(directory):
         state.mkdir(mode=0o700)
         run(BIN / "portal", "keygen", "--private-key-file", state / "device.key")
         write_json(state / "policy.json", {})
-        config = {"tun_name": "portal0", "private_key_file": str(state / "device.key"), "listen": "0.0.0.0:51820", "workers": 2, "api_token_file": str(state / "api.token"), "coordinator": {"url": "https://192.0.2.1:8443", "device_name": name, "credential_file": str(state / "device.json"), "policy_file": str(state / "policy.json"), "map_file": str(state / "map.json"), "ca_file": str(directory / "tls.pem"), "endpoints": [endpoint]}}
+        config = {"tun_name": "portal0", "private_key_file": str(state / "device.key"), "listen": "0.0.0.0:51820", "workers": 2, "api_token_file": str(state / "api.token"), "coordinator": {"url": origin, "device_name": name, "credential_file": str(state / "device.json"), "policy_file": str(state / "policy.json"), "map_file": str(state / "map.json"), "ca_file": str(directory / "tls.pem"), "endpoints": [endpoint]}}
         if name == "b":
             shared = state / "shared"
             shared.mkdir(mode=0o700)
@@ -255,12 +374,12 @@ def main(directory):
     grant = {identity_a["public_key"]: {"tcp": [8080], "services": ["files", "terminal"]}}
     write_json(Path(b["coordinator"]["policy_file"]), grant)
 
-    if nat:
-        # Block all WireGuard replies before either agent can establish a session.
-        subprocess.run(["nft", "-f", "-"], input="""table inet portal_block {
- chain input { type filter hook input priority -10; policy accept; udp dport 51820 drop; }
-}
-""", text=True, check=True)
+    if nat or relay:
+        block_direct()
+    if relay:
+        # Keep HTTPS and STUN on the main route while the relay path has a lower MTU.
+        run("ip", "route", "add", server_ip + "/32", "dev", "pc", "mtu", "1350", "table", "247")
+        run("ip", "rule", "add", "iif", "lo", "to", server_ip, "ipproto", "udp", "dport", "3479", "lookup", "247")
     agents = []
     for name, config in zip(("a", "b"), configs):
         agents.append(spawn("agent-" + name, [BIN / "portal", "run", "--config", config["_path"]], directory, prefix=config.get("_namespace", ())))
@@ -289,20 +408,42 @@ time.sleep(3600)
     spawn("echo-a", ["python3", "-c", echo_server], directory)
     if nat:
         wait_for(lambda: "192.0.2.2:45678" in Path(b["coordinator"]["map_file"]).read_text(), "STUN-discovered external port")
+    if nat and not relay:
         try:
             command(a, "connect", peer_device_id=identity_b["id"])
         except subprocess.CalledProcessError as error:
             assert "P2P direct path timed out" in error.stderr, error.stderr
         else:
             raise AssertionError("signaling ACK falsely reported a working blocked UDP path")
-        run("nft", "delete", "table", "inet", "portal_block")
+        unblock_direct()
         print("PASS: blocked UDP path times out despite signaling ACK", flush=True)
-    assert "path=direct" in command(a, "connect", peer_device_id=identity_b["id"])
-    assert "path=direct" in command(a, "list")
+    expected_path = "relayed" if relay else "direct"
+    if relay:
+        wait_for(lambda: agent_snapshot(a)["network"].get("relay") == "mtu_probe_failed",
+                 "relay reports the small outer MTU")
+        run("ip", "rule", "del", "iif", "lo", "to", server_ip, "ipproto", "udp", "dport", "3479", "lookup", "247")
+        run("ip", "route", "flush", "table", "247")
+        print("PASS: relay registration detects a path below its required MTU", flush=True)
+        try:
+            wait_for(lambda: "path=relayed" in command(a, "list"), "background UDP relay fallback", seconds=35)
+        except AssertionError:
+            print("Relay health:", json.load(opener.open(origin + "/health", timeout=5))["relay"], flush=True)
+            for config in configs:
+                snapshot = agent_snapshot(config)
+                print("Agent:", snapshot["network"], snapshot["peers"], snapshot["stats"], flush=True)
+            raise
+        assert json.loads(run("ip", "-j", "link", "show", "portal0"))[0]["mtu"] <= 1300
+    assert f"path={expected_path}" in command(a, "connect", peer_device_id=identity_b["id"])
+    assert f"path={expected_path}" in command(a, "list")
     if nat:
-        print("PASS: integrated coordinator STUN discovered via HTTPS map, translated UDP port, NAT hole punching and UDP recovery", flush=True)
+        print("PASS: integrated coordinator STUN discovered via HTTPS map and translated UDP port", flush=True)
     wait_for(lambda: echo(identity_b["ipv4"]).close() is None, "IPv4 TCP")
     wait_for(lambda: echo(identity_b["ipv6"]).close() is None, "IPv6 TCP")
+    if relay:
+        namespaces = [(), namespace, server_namespace]
+        if nat:
+            namespaces.append(gateway_namespace)
+        check_relay_mtu(identity_b, namespaces)
     assert denied(identity_b["ipv4"], 8081), "ungranted port was reachable"
     reverse_probe = """import socket,sys
 try:
@@ -323,6 +464,24 @@ else:
     else:
         raise AssertionError("manual API changed managed peers")
 
+    if relay:
+        check_partial_revocation(a, identity_b, Path(b["coordinator"]["policy_file"]),
+                                 grant, identity_a["public_key"])
+        check_switching(a, identity_b)
+        check_relay_outage(a, identity_b, server_namespace,
+                           lambda: json.load(opener.open(origin + "/health", timeout=5)))
+        # Withdraw the last permission while the relay and HTTPS remain reachable.
+        live = echo(identity_b["ipv4"])
+        write_json(Path(b["coordinator"]["policy_file"]), {})
+        wait_for(lambda: "peers=0" in command(a, "status"), "relay policy revocation")
+        assert denied(identity_b["ipv4"], connection=live)
+        live.close()
+        write_json(Path(b["coordinator"]["policy_file"]), grant)
+        wait_for(lambda: echo(identity_b["ipv4"]).close() is None, "relay regrant", seconds=35)
+        print("PASS: relay permission revocation and recovery", flush=True)
+        unblock_direct()
+        wait_for(lambda: "path=direct" in command(a, "list"), "direct path before coordinator outage", seconds=45)
+
     live = echo(identity_b["ipv4"])
     stop(coordinator)
     write_json(Path(b["coordinator"]["policy_file"]), {})
@@ -336,12 +495,14 @@ else:
     assert denied(identity_b["ipv4"]), "expired map still allowed TCP"
     print("PASS: coordinator outage expires permissions on the packet path", flush=True)
 
-    coordinator = spawn("coordinator-restart", coordinator_args, directory)
+    if relay:
+        block_direct()
+    coordinator = spawn("coordinator-restart", coordinator_args, directory, prefix=server_namespace)
     wait_for(lambda: "lease_active=true" in command(a, "status") and "lease_active=true" in command(b, "status"), "coordinator reconnection", seconds=15)
-    wait_for(lambda: echo(identity_b["ipv4"]).close() is None, "TCP after coordinator restart")
+    wait_for(lambda: echo(identity_b["ipv4"]).close() is None, "TCP after coordinator restart", seconds=35)
     context = ssl.create_default_context(cafile=str(directory / "tls.pem"))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
-    request = urllib.request.Request("https://192.0.2.1:8443/api/v1/devices/" + identity_b["id"], method="DELETE", headers={"Authorization": "Bearer " + owner_token.read_text().strip()})
+    request = urllib.request.Request(origin + "/api/v1/devices/" + identity_b["id"], method="DELETE", headers={"Authorization": "Bearer " + owner_token.read_text().strip()})
     assert opener.open(request, timeout=5).status == 204
     wait_for(lambda: "peers=0" in command(a, "status") and agents[1].poll() is None and "lease_active=false" in command(b, "status"), "online device revocation")
     assert denied(identity_b["ipv4"])

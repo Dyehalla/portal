@@ -231,6 +231,7 @@ impl Agent {
             result = self.policies() => result,
             result = self.incoming() => result,
             result = self.discovery() => result,
+            result = self.relay_sessions() => result,
             result = self.publish_services() => result,
             result = self.desired_policies() => result,
         };
@@ -437,6 +438,65 @@ impl Agent {
         }
     }
 
+    async fn relay_sessions(&self) -> Result<(), String> {
+        loop {
+            let wants = {
+                let runtime = self
+                    .runtime
+                    .lock()
+                    .map_err(|_| "runtime state unavailable")?;
+                let state = runtime
+                    .managed
+                    .as_ref()
+                    .ok_or("managed state unavailable")?;
+                state
+                    .map
+                    .supported_relay()
+                    .filter(|_| runtime.wants_relay_session(state.deadline))
+                    .cloned()
+            };
+            if let Some(descriptor) = wants {
+                let mut endpoints = if descriptor.endpoints.is_empty() {
+                    let origin = self.client.coordinator_host();
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::lookup_host((origin.as_str(), descriptor.port)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(addrs)) => addrs.collect(),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    descriptor.endpoints.clone()
+                };
+                {
+                    let runtime = self
+                        .runtime
+                        .lock()
+                        .map_err(|_| "runtime state unavailable")?;
+                    endpoints.retain(|endpoint| runtime.endpoint_supported(*endpoint));
+                }
+                endpoints.truncate(8);
+                if !endpoints.is_empty() {
+                    let started = Instant::now();
+                    match self.client.relay_session().await {
+                        Ok(session) => self
+                            .runtime
+                            .lock()
+                            .map_err(|_| "runtime state unavailable")?
+                            .install_relay_session(session, &descriptor, endpoints, started)?,
+                        Err(ClientError::Unauthorized) => {
+                            self.transient(&ClientError::Unauthorized)?
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
     async fn discovery(&self) -> Result<(), String> {
         loop {
             let listen = self
@@ -589,21 +649,26 @@ impl Agent {
             .copied()
             .filter(|e| runtime.endpoint_supported(*e))
             .collect();
-        if candidates.is_empty() {
+        if candidates.is_empty()
+            && !(signal.relay_ready == Some(true) && runtime.relay_registered())
+        {
             return Err("peer has no supported endpoint candidate".into());
         }
         runtime.start_managed_probe(key, candidates)
     }
 
     pub(crate) async fn connect(&self, peer_device_id: String) -> Result<String, String> {
-        tokio::time::timeout(Duration::from_secs(28), self.connect_inner(peer_device_id))
+        let (map, _, _) = self.snapshot()?;
+        let relay = map.supported_relay().is_some();
+        let timeout = Duration::from_secs(if relay { 45 } else { 28 });
+        tokio::time::timeout(timeout, self.connect_inner(peer_device_id, relay))
             .await
             .map_err(|_| {
                 "P2P connection deadline exceeded; background retries continue".to_string()
             })?
     }
 
-    async fn connect_inner(&self, peer_device_id: String) -> Result<String, String> {
+    async fn connect_inner(&self, peer_device_id: String, relay: bool) -> Result<String, String> {
         let (map, _, deadline) = self.snapshot()?;
         if deadline <= Instant::now()
             || !map
@@ -628,7 +693,7 @@ impl Agent {
         }
         self.apply_signal(&signal, false)?;
         let key = policy::public_key(&signal.peer.public_key)?;
-        let until = Instant::now() + Duration::from_secs(15);
+        let until = Instant::now() + Duration::from_secs(if relay { 30 } else { 15 });
         loop {
             {
                 let runtime = self
@@ -650,16 +715,22 @@ impl Agent {
                     return Err("peer access revoked".into());
                 }
                 let path = runtime.managed_path(&key)?;
-                if path.state == "direct" {
+                if matches!(path.state, "direct" | "relayed") {
                     return Ok(format!(
-                        "peer={} signaling=accepted path=direct endpoint={}",
+                        "peer={} signaling=accepted path={} endpoint={}",
                         signal.peer.id,
+                        path.state,
                         path.endpoint.expect("verified endpoint")
                     ));
                 }
             }
             if Instant::now() >= until {
-                return Err("P2P direct path timed out; background retries continue".into());
+                return Err(if relay {
+                    "P2P path timed out; background retries continue"
+                } else {
+                    "P2P direct path timed out; background retries continue"
+                }
+                .into());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

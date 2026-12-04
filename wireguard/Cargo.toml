@@ -5,6 +5,8 @@ edition = "2024"
 description = "Embeddable WireGuard devices for virtual networks"
 
 [dependencies]
+rand = "0.8"
+relay-protocol = { path = "../relay-protocol" }
 boringtun = { version = "=0.7.1", default-features = false }
 zeroize = "1.8"
 

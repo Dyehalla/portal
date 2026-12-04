@@ -54,7 +54,7 @@ fn exchange(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n",
                 body.len()
             ),
-            Duration::from_secs(30),
+            Duration::from_secs(48),
         ),
         None => (
             "GET /api/v1/snapshot",

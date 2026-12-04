@@ -5,6 +5,7 @@ pub(crate) struct ConnectionContext {
     pub target: Device,
     permissions: PeerPermissions,
     target_policy_revision: u64,
+    relay_ready: Option<bool>,
     network_id: String,
     generation: String,
     revision: u64,
@@ -22,6 +23,7 @@ impl ConnectionContext {
             peer,
             permissions: self.permissions.clone(),
             target_policy_revision: self.target_policy_revision,
+            relay_ready: self.relay_ready,
             expires_at,
         }
     }
@@ -37,6 +39,7 @@ impl ConnectionContext {
 
 fn connection_context(
     db: &Connection,
+    relay: Option<&crate::relay::Shared>,
     credential: Credential,
     target_id: &str,
 ) -> Result<ConnectionContext> {
@@ -66,10 +69,22 @@ fn connection_context(
         .ok_or_else(|| {
             Error::forbidden("destination does not permit connections from this peer")
         })?;
-    if requester.endpoints.is_empty() || target.endpoints.is_empty() {
-        return Err(Error::conflict(
-            "both peers must publish endpoint candidates before requesting a connection",
-        ));
+    let relay_ready = relay.map(|relay| {
+        let keys = [&requester.public_key, &target.public_key]
+            .map(|key| portal_net::validate::public_key(key));
+        let state = relay.lock();
+        let now = std::time::Instant::now();
+        keys.into_iter()
+            .all(|key| key.is_ok_and(|key| state.ready(&key, now)))
+    });
+    if (requester.endpoints.is_empty() || target.endpoints.is_empty()) && relay_ready != Some(true)
+    {
+        let message = if relay_ready.is_some() {
+            "both peers need endpoint candidates or confirmed relay registrations"
+        } else {
+            "both peers must publish endpoint candidates before requesting a connection"
+        };
+        return Err(Error::conflict(message));
     }
     let (network_id, generation, revision) = db.query_row(
         "SELECT network_id,generation,revision FROM network WHERE id=1",
@@ -81,6 +96,7 @@ fn connection_context(
         target,
         permissions,
         target_policy_revision: target_policy.revision,
+        relay_ready,
         network_id,
         generation,
         revision,
@@ -95,7 +111,7 @@ impl Store {
         target_id: &str,
     ) -> Result<ConnectionContext> {
         let tx = self.connection.transaction()?;
-        let context = connection_context(&tx, credential, target_id)?;
+        let context = connection_context(&tx, self.relay.as_ref(), credential, target_id)?;
         tx.commit()?;
         Ok(context)
     }
@@ -111,7 +127,7 @@ impl Store {
         if target.id != target_id {
             return Err(Error::not_found());
         }
-        let context = connection_context(&tx, source_credential, target_id)?;
+        let context = connection_context(&tx, self.relay.as_ref(), source_credential, target_id)?;
         tx.commit()?;
         Ok(context)
     }

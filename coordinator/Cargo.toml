@@ -6,6 +6,8 @@ rust-version = "1.89"
 description = "User and device registry for Portal networks"
 
 [dependencies]
+libc = "0.2"
+relay-protocol = { path = "../relay-protocol" }
 portal-net = { path = "../net" }
 axum = "0.7"
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }

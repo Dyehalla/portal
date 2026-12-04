@@ -282,6 +282,7 @@ fn collect<R: BufRead, W: Write>(
             key_file: directory.join("key.pem"),
         },
         stun: StunConfig::default(),
+        relay: Default::default(),
     };
     if prompt
         .yes("Изменить адресные пулы VPN (по умолчанию 10.77.0.0/16 и fd77:706f:7274::/64)?")?

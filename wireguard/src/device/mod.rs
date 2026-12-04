@@ -411,12 +411,54 @@ impl Device {
     pub fn peer_path(&self, key: &PeerKey) -> Result<crate::PeerPath, DeviceError> {
         let peer = self.peer(key)?;
         let runtime = lock(&peer.runtime);
-        let mut path = runtime.path.snapshot(std::time::Instant::now());
-        // Manual WireGuard endpoints remain visible even before a handshake.
-        if path.endpoint.is_none() {
+        let io = self.io.as_ref().expect("running device owns its backend");
+        let relay = lock(&io.relay);
+        let now = std::time::Instant::now();
+        let mut path = runtime
+            .path
+            .selected(now, relay.configured(), relay.ready(now));
+        if path.endpoint.is_none() && !relay.configured() {
             path.endpoint = runtime.endpoint;
         }
         Ok(path)
+    }
+
+    /// Set the lifetime of relay transport from the applied map.
+    pub fn configure_relay(
+        &self,
+        deadline: Option<std::time::Instant>,
+        reset: bool,
+    ) -> Result<(), DeviceError> {
+        self.ensure_running()?;
+        let io = self.io.as_ref().expect("running device owns its backend");
+        let mut relay = lock(&io.relay);
+        if relay.configured() != deadline.is_some() {
+            io.relay_dont_fragment(deadline.is_some())?;
+        }
+        relay.configure(deadline, reset);
+        Ok(())
+    }
+
+    pub fn install_relay_session(
+        &self,
+        session: crate::RelaySession,
+        endpoints: Vec<SocketAddr>,
+        deadline: std::time::Instant,
+    ) -> Result<(), DeviceError> {
+        self.ensure_running()?;
+        let io = self.io.as_ref().expect("running device owns its backend");
+        lock(&io.relay).install(session, endpoints, deadline);
+        Ok(())
+    }
+
+    pub fn wants_relay_session(&self, deadline: std::time::Instant) -> bool {
+        self.io
+            .as_ref()
+            .is_some_and(|io| lock(&io.relay).wants_session(deadline, std::time::Instant::now()))
+    }
+
+    pub fn relay_status(&self) -> Option<&'static str> {
+        lock(&self.io.as_ref()?.relay).status(std::time::Instant::now())
     }
 
     /// Start STUN transactions without opening or replacing any transport socket.
@@ -564,7 +606,9 @@ impl Device {
                 }
             }
         }
-        self.io.take();
+        if let Some(io) = self.io.take() {
+            lock(&io.relay).configure(None, true);
+        }
         match lock(&self.worker_failure).clone() {
             Some(WorkerFailure::Io(message)) => Err(DeviceError::WorkerFailed(message)),
             Some(WorkerFailure::Panicked) => Err(DeviceError::WorkerPanicked),
@@ -708,6 +752,161 @@ mod p2p_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    #[test]
+    fn wireguard_falls_back_to_relay_and_recovers_direct_without_replacing_peer() {
+        use relay_protocol::{Frame, Kind, MAX_DATAGRAM, NONCE, Sender, Session};
+        use std::{io::ErrorKind, net::UdpSocket};
+
+        let (a, tun_a) = device([7; 32]);
+        let (b, tun_b) = device([8; 32]);
+        let a_key = a.public_key();
+        let b_key = b.public_key();
+        peer(&a, b_key, "10.0.0.2/32");
+        peer(&b, a_key, "10.0.0.1/32");
+        let peer_a = a.peer(&b_key).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut counters = [Sender::default(), Sender::default()];
+        let mut registered = [false; 2];
+        let devices = [&a, &b];
+        let keys = [a_key, b_key];
+        for (i, device) in devices.into_iter().enumerate() {
+            device.configure_relay(Some(deadline), true).unwrap();
+            device
+                .install_relay_session(
+                    Session {
+                        id: [i as u8; 16],
+                        uplink: [1 + i as u8; 32],
+                        downlink: [3 + i as u8; 32],
+                        valid_for_ms: 60_000,
+                        generation: "test".into(),
+                    },
+                    vec![relay],
+                    deadline,
+                )
+                .unwrap();
+        }
+
+        let mut pump_relay = || {
+            let mut input = [0; MAX_DATAGRAM];
+            let mut output = [0; MAX_DATAGRAM];
+            let (len, source) = match socket.recv_from(&mut input) {
+                Ok(packet) => packet,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    return;
+                }
+                Err(error) => panic!("relay test socket failed: {error}"),
+            };
+            let frame = Frame::parse(&input[..len]).unwrap();
+            let from = usize::from(frame.session[0]);
+            assert_eq!(source, devices[from].listen_addr());
+            assert!(frame.authenticate(&[1 + from as u8; 32]));
+            let reply = |to: usize,
+                         kind,
+                         body: &[&[u8]],
+                         counters: &mut [Sender; 2],
+                         out: &mut [u8; MAX_DATAGRAM]| {
+                let packet = counters[to]
+                    .frame(&[3 + to as u8; 32], [to as u8; 16], kind, body, out)
+                    .unwrap();
+                socket.send_to(packet, devices[to].listen_addr()).unwrap();
+            };
+            match frame.kind {
+                Kind::Register => reply(
+                    from,
+                    Kind::Challenge,
+                    &[&[42; NONCE]],
+                    &mut counters,
+                    &mut output,
+                ),
+                Kind::Confirm => {
+                    assert_eq!(&frame.body[..NONCE], &[42; NONCE]);
+                    registered[from] = true;
+                    reply(
+                        from,
+                        Kind::Registered,
+                        &[frame.body],
+                        &mut counters,
+                        &mut output,
+                    );
+                }
+                Kind::Keepalive => {
+                    reply(from, Kind::Alive, &[frame.body], &mut counters, &mut output)
+                }
+                Kind::Data if registered[1 - from] => {
+                    let (target, packet) = frame.data().unwrap();
+                    assert_eq!(target, keys[1 - from]);
+                    reply(
+                        1 - from,
+                        Kind::Data,
+                        &[&keys[from], packet],
+                        &mut counters,
+                        &mut output,
+                    );
+                }
+                Kind::Data => {}
+                _ => panic!("unexpected relay frame from device"),
+            }
+        };
+
+        let paths = || (a.peer_path(&b_key).unwrap(), b.peer_path(&a_key).unwrap());
+        let mut wait_path = |expected| {
+            let until = Instant::now() + Duration::from_secs(12);
+            loop {
+                let (left, right) = paths();
+                if left.state == expected && right.state == expected {
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "expected {expected}, got {left:?} / {right:?}"
+                );
+                pump_relay();
+            }
+        };
+        wait_path("relayed");
+
+        let mut packet = vec![0; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        tun_a.send(&packet).unwrap();
+        tun_b.set_nonblocking(true).unwrap();
+        let mut received = [0; 100];
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(len) = tun_b.recv(&mut received) {
+                assert_eq!(&received[..len], &packet);
+                break;
+            }
+            assert!(Instant::now() < until, "no data through relay");
+            pump_relay();
+        }
+
+        a.set_peer_candidates(&b_key, vec![b.listen_addr()])
+            .unwrap();
+        b.set_peer_candidates(&a_key, vec![a.listen_addr()])
+            .unwrap();
+        wait_direct(&a, &b_key, b.listen_addr());
+        wait_direct(&b, &a_key, a.listen_addr());
+        assert!(Arc::ptr_eq(&peer_a, &a.peer(&b_key).unwrap()));
+        tun_a.send(&packet).unwrap();
+        tun_b.set_nonblocking(false).unwrap();
+        tun_b
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let len = tun_b.recv(&mut received).unwrap();
+        assert_eq!(&received[..len], &packet);
+    }
+
     #[test]
     fn shared_socket_stun_candidate_fanout_data_and_endpoint_recovery() {
         use std::net::UdpSocket;

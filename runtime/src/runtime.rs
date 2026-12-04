@@ -35,6 +35,7 @@ pub(crate) struct Runtime {
     pub(crate) dual_stack: bool,
     device: Option<Device>,
     tun_name: String,
+    mtu: u32,
     addresses: Vec<InterfaceAddress>,
     link_up: bool,
     auto_routes: bool,
@@ -133,6 +134,7 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
         dual_stack: options.dual_stack,
         device: Some(device),
         tun_name: options.tun_name,
+        mtu: options.mtu,
         addresses: configured_addresses,
         link_up,
         auto_routes: options.auto_routes,
@@ -350,7 +352,7 @@ impl Runtime {
         &self,
         device_id: &str,
         id: &str,
-        direct: bool,
+        require_path: bool,
     ) -> Result<SocketAddr, ServiceTargetError> {
         use ServiceTargetError::*;
         let state = self.managed.as_ref().ok_or(Unavailable)?;
@@ -368,11 +370,11 @@ impl Runtime {
             return Err(Forbidden);
         }
         let port = port.ok_or(Unavailable)?;
-        if direct {
+        if require_path {
             let key = policy::public_key(&peer.device.public_key).map_err(|_| NoPath)?;
             if !self
                 .managed_path(&key)
-                .is_ok_and(|path| path.state == "direct")
+                .is_ok_and(|path| matches!(path.state, "direct" | "relayed"))
             {
                 return Err(NoPath);
             }
@@ -542,6 +544,7 @@ impl Runtime {
                 coordinator_connected: state.connected,
                 lease_active: state.lease_active(now),
                 lease_remaining_seconds: state.lease_remaining_seconds(now),
+                relay: device.relay_status(),
             }),
             peers,
             services: self.service_inventory(),
@@ -615,7 +618,22 @@ impl Runtime {
             .copied()
             .filter(|key| !compiled.rules.peers.contains_key(key))
             .collect::<Vec<_>>();
+        let relay = map.supported_relay();
+        let relay_reset = self.managed.as_ref().is_none_or(|old| {
+            old.map.generation != map.generation || old.map.supported_relay() != relay
+        });
         let result = access.update(compiled.rules, deadline, |changed| {
+            if relay.is_some() && self.mtu > portal::RELAY_TUN_MTU {
+                self.platform
+                    .set_mtu(&self.tun_name, portal::RELAY_TUN_MTU)?;
+                self.mtu = portal::RELAY_TUN_MTU;
+            }
+            self.device
+                .as_ref()
+                .expect("running device")
+                .configure_relay(relay.map(|_| deadline), relay_reset)
+                .map_err(|e| e.to_string())?;
+
             if changed {
                 // Holding the worker gate drains in-flight operations. Discard pending
                 // plaintext before enabling new grants, preserving authenticated sessions.
@@ -708,6 +726,40 @@ impl Runtime {
             .as_ref()
             .ok_or("device stopped")?
             .peer_path(key)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn wants_relay_session(&self, deadline: Instant) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.wants_relay_session(deadline))
+    }
+
+    pub(crate) fn relay_registered(&self) -> bool {
+        self.device.as_ref().and_then(Device::relay_status) == Some("registered")
+    }
+
+    pub(crate) fn install_relay_session(
+        &self,
+        session: portal::RelaySession,
+        descriptor: &portal_net::model::RelayService,
+        endpoints: Vec<SocketAddr>,
+        requested_at: Instant,
+    ) -> Result<(), String> {
+        let state = self.managed.as_ref().ok_or("managed state unavailable")?;
+        if state.map.generation != session.generation
+            || state.map.supported_relay() != Some(descriptor)
+            || !(1..=120_000).contains(&session.valid_for_ms)
+        {
+            return Ok(());
+        }
+        let deadline = state
+            .deadline
+            .min(requested_at + Duration::from_millis(session.valid_for_ms));
+        self.device
+            .as_ref()
+            .ok_or("device stopped")?
+            .install_relay_session(session, endpoints, deadline)
             .map_err(|e| e.to_string())
     }
 

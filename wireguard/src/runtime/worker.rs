@@ -9,7 +9,7 @@ use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 
 use crate::access::AccessGuard;
-use crate::device::registry::{DeviceState, Peer};
+use crate::device::registry::{DeviceState, Peer, PeerRuntime};
 use crate::device::{
     DeviceCounters, MAX_DATAGRAM_SIZE, PeerKey, SecretKey, TIMER_POLL_INTERVAL, allowed_source,
     lock, read_lock,
@@ -151,6 +151,34 @@ fn process_packet(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Transport {
+    Direct(SocketAddr),
+    Relay(PeerKey),
+}
+
+impl Transport {
+    fn send(self, io: &PacketIo, packet: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Direct(endpoint) => io.send_udp(endpoint, packet),
+            Self::Relay(peer) => lock(&io.relay).send(io, &peer, packet),
+        }
+    }
+
+    fn selected(io: &PacketIo, peer: &Peer, runtime: &PeerRuntime, now: Instant) -> Option<Self> {
+        let relay = lock(&io.relay);
+        if !relay.configured() {
+            return runtime.endpoint.map(Self::Direct);
+        }
+        let path = runtime.path.selected(now, true, relay.ready(now));
+        match path.state {
+            "direct" => path.endpoint.map(Self::Direct),
+            "relayed" => Some(Self::Relay(peer.public_key)),
+            _ => None,
+        }
+    }
+}
+
 // Validate and classify an inbound datagram, then pass it to the selected tunnel.
 #[allow(clippy::too_many_arguments)]
 fn handle_udp(
@@ -168,6 +196,19 @@ fn handle_udp(
     if lock(&io.discovery).receive(source, datagram) {
         return true;
     }
+    let (transport, datagram) = if relay_protocol::is_relay(datagram) {
+        let Some((peer, packet)) = lock(&io.relay).receive(io, source, datagram, Instant::now())
+        else {
+            // Control frames terminate here.
+            return true;
+        };
+        if access.as_ref().is_some_and(|a| !a.peer_allowed(&peer)) {
+            return false;
+        }
+        (Transport::Relay(peer), packet)
+    } else {
+        (Transport::Direct(source), datagram)
+    };
     let parsed = match Tunn::parse_packet(datagram) {
         Ok(packet) => packet,
         Err(_) => return false,
@@ -175,7 +216,7 @@ fn handle_udp(
     let prepared = match rate_limiter.prepare_packet(Some(source.ip()), parsed, scratch) {
         Ok(packet) => packet,
         Err(TunnResult::WriteToNetwork(cookie)) => {
-            return io.send_udp(source, cookie).is_ok();
+            return transport.send(io, cookie).is_ok();
         }
         Err(_) => return false,
     };
@@ -203,32 +244,65 @@ fn handle_udp(
     let Some((peer, packet_kind)) = peer_and_kind else {
         return false;
     };
-    if access
-        .as_ref()
-        .is_some_and(|a| !a.peer_allowed(&peer.public_key))
+    if matches!(transport, Transport::Relay(key) if key != peer.public_key)
+        || access
+            .as_ref()
+            .is_some_and(|a| !a.peer_allowed(&peer.public_key))
     {
         return false;
     }
 
+    let data_index = match prepared.packet() {
+        Packet::PacketData(data) => Some(data.receiver_idx),
+        _ => None,
+    };
     let (result, flush_endpoint) = {
         let mut runtime = lock(&peer.runtime);
         let result = runtime.tunnel.handle_prepared_packet(prepared, scratch);
         let accepted = !matches!(&result, TunnResult::Err(_));
         let flush_queue = accepted && matches!(&result, TunnResult::WriteToNetwork(_));
-        if accepted && matches!(packet_kind, PacketKind::Handshake | PacketKind::Data) {
-            runtime.path.received(source, Instant::now());
-        }
+        let now = Instant::now();
         if accepted && packet_kind != PacketKind::Cookie {
-            runtime.endpoint = Some(source);
-            runtime.pending_handshake = false;
+            let confirming = matches!(packet_kind, PacketKind::Handshake | PacketKind::Data);
+            match transport {
+                Transport::Direct(source) => {
+                    let relay = lock(&io.relay);
+                    if packet_kind == PacketKind::Initiation
+                        && let TunnResult::WriteToNetwork(response) = &result
+                    {
+                        let index = u32::from_le_bytes(response[4..8].try_into().unwrap());
+                        runtime.path.direct_response(source, index, now);
+                    }
+                    if confirming
+                        && (packet_kind == PacketKind::Handshake
+                            || !relay
+                                .ready(now)
+                                .is_some_and(|(_, since)| runtime.path.relay_fresh(now, since))
+                            || runtime.path.direct_ack(source, data_index, now)
+                            || runtime.path.direct_fresh(now, relay.configured()))
+                    {
+                        runtime.path.received(source, now);
+                    }
+                    runtime.endpoint = Some(source);
+                }
+                Transport::Relay(_) if confirming => runtime.path.relay_received(now),
+                Transport::Relay(_) => {}
+            }
+            if confirming || matches!(transport, Transport::Direct(_)) {
+                runtime.pending_handshake = false;
+            }
         }
-        let endpoint = flush_queue.then(|| runtime.endpoint.unwrap_or(source));
+        let endpoint = if flush_queue {
+            Transport::selected(io, &peer, &runtime, now)
+        } else {
+            None
+        };
         (result, endpoint)
     };
     let mut io_success = true;
     match result {
         TunnResult::WriteToNetwork(packet) => {
-            if io.send_udp(source, packet).is_err() {
+            if transport.send(io, packet).is_err() {
                 io_success = false;
             }
         }
@@ -276,7 +350,7 @@ fn handle_udp(
             };
             match queued {
                 TunnResult::WriteToNetwork(packet) => {
-                    if io.send_udp(endpoint, packet).is_err() {
+                    if endpoint.send(io, packet).is_err() {
                         io_success = false;
                     }
                 }
@@ -378,7 +452,7 @@ fn handle_tun(
 
     let (endpoint, output) = {
         let mut runtime = lock(&peer.runtime);
-        let endpoint = runtime.endpoint;
+        let endpoint = Transport::selected(io, &peer, &runtime, Instant::now());
         let output = runtime.tunnel.encapsulate(packet, scratch);
         let packet_queued_for_handshake = matches!(&output, TunnResult::Done)
             || matches!(&output, TunnResult::WriteToNetwork(datagram) if is_handshake_initiation(datagram));
@@ -394,7 +468,7 @@ fn handle_tun(
                 peer.count_tx(packet.len());
             }
             if let Some(endpoint) = endpoint {
-                if io.send_udp(endpoint, datagram).is_err() {
+                if endpoint.send(io, datagram).is_err() {
                     return false;
                 }
             } else if is_handshake_initiation(datagram) {
@@ -428,6 +502,11 @@ fn run_timers(
     access_control: Option<&crate::AccessControl>,
 ) {
     rate_limiter.reset_count();
+    let now = Instant::now();
+    {
+        let mut relay = lock(&io.relay);
+        relay.tick(io, now);
+    }
     let peers = read_lock(state).peers.values().cloned().collect::<Vec<_>>();
     for peer in peers {
         let access = access_control.map(crate::AccessControl::lock);
@@ -437,29 +516,41 @@ fn run_timers(
         {
             continue;
         }
-        let probes = lock(&peer.runtime).path.probes(Instant::now());
-        if !probes.is_empty() {
-            let mut runtime = lock(&peer.runtime);
-            if let TunnResult::WriteToNetwork(packet) =
+        let mut runtime = lock(&peer.runtime);
+        let (relay_mode, registration) = {
+            let relay = lock(&io.relay);
+            (relay.configured(), relay.ready(now))
+        };
+        let direct = if relay_mode {
+            runtime.path.probes_with_relay(now)
+        } else {
+            runtime.path.probes(now)
+        };
+        // One initiation at a time so a fresh relay probe cannot replace the
+        // direct initiation whose response would switch the selected path.
+        let probe_relay = direct.is_empty()
+            && registration.is_some_and(|(_, since)| runtime.path.relay_probe(now, since));
+        if (!direct.is_empty() || probe_relay)
+            && let TunnResult::WriteToNetwork(packet) =
                 runtime.tunnel.format_handshake_initiation(scratch, true)
-            {
-                for endpoint in probes {
-                    if io.send_udp(endpoint, packet).is_err() {
-                        stats.udp_send_errors.fetch_add(1, Ordering::Relaxed);
-                    }
+        {
+            for endpoint in direct {
+                if io.send_udp(endpoint, packet).is_err() {
+                    stats.udp_send_errors.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            if probe_relay && Transport::Relay(peer.public_key).send(io, packet).is_err() {
+                stats.udp_send_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            continue;
         }
-        let (endpoint, output) = {
-            let mut runtime = lock(&peer.runtime);
-            let Some(endpoint) = runtime.endpoint else {
-                continue;
-            };
-            let result = runtime.tunnel.update_timers(scratch);
-            (endpoint, result)
-        };
-        if let TunnResult::WriteToNetwork(packet) = output
-            && io.send_udp(endpoint, packet).is_err()
+        let path = Transport::selected(io, &peer, &runtime, now);
+        if path.is_none() && !relay_mode {
+            continue;
+        }
+        if let TunnResult::WriteToNetwork(packet) = runtime.tunnel.update_timers(scratch)
+            && let Some(endpoint) = path
+            && endpoint.send(io, packet).is_err()
         {
             stats.timer_send_errors.fetch_add(1, Ordering::Relaxed);
             stats.udp_send_errors.fetch_add(1, Ordering::Relaxed);

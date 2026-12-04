@@ -1,5 +1,5 @@
 [workspace]
-members = ["wireguard", "net", "runtime", "cli", "coordinator"]
+members = ["wireguard", "net", "runtime", "cli", "coordinator", "relay-protocol"]
 resolver = "3"
 
 [patch.crates-io]

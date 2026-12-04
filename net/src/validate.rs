@@ -67,3 +67,11 @@ pub fn validate_endpoints(endpoints: &[SocketAddr]) -> Result<(), &'static str> 
     }
     Ok(())
 }
+pub fn validate_service_ports(ports: &crate::model::ServicePorts) -> Result<(), &'static str> {
+    if ports.values().any(|port| *port == 0)
+        || validate_service_ids(ports.keys().map(String::as_str)).is_err()
+    {
+        return Err("invalid service inventory");
+    }
+    Ok(())
+}

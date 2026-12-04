@@ -2311,3 +2311,372 @@ async fn owner_policy_requires_target_ack_and_detects_conflicts_and_foreign_muta
         "Сервер"
     );
 }
+
+#[tokio::test]
+async fn relay_udp_registration_forwarding_and_policy_commit() {
+    use relay_protocol::{Frame, Kind, MAX_DATAGRAM, NONCE, PROBE_BODY, Sender, Session};
+    use tokio::net::UdpSocket;
+
+    struct Agent {
+        socket: UdpSocket,
+        relay: std::net::SocketAddr,
+        session: Session,
+        sender: Sender,
+    }
+
+    impl Agent {
+        fn frame(&mut self, kind: Kind, body: &[&[u8]]) -> Vec<u8> {
+            self.sender
+                .frame(
+                    &self.session.uplink,
+                    self.session.id,
+                    kind,
+                    body,
+                    &mut [0; MAX_DATAGRAM],
+                )
+                .unwrap()
+                .to_vec()
+        }
+        async fn send(&self, bytes: &[u8]) {
+            self.socket.send_to(bytes, self.relay).await.unwrap();
+        }
+        async fn receive(&self) -> Vec<u8> {
+            let mut out = vec![0; MAX_DATAGRAM];
+            let (len, source) = timeout(Duration::from_secs(2), self.socket.recv_from(&mut out))
+                .await
+                .expect("relay did not reply")
+                .unwrap();
+            assert_eq!(source, self.relay);
+            out.truncate(len);
+            let frame = Frame::parse(&out).unwrap();
+            assert!(frame.authenticate(&self.session.downlink));
+            assert_eq!(frame.session, self.session.id);
+            out
+        }
+        async fn register(&mut self, kind: Kind) {
+            let request = self.frame(kind, &[&[0; NONCE]]);
+            self.send(&request).await;
+            let response = self.receive().await;
+            let challenge = Frame::parse(&response).unwrap();
+            assert!(challenge.kind == Kind::Challenge);
+            assert!(response.len() <= request.len());
+            let mut probe = [0; PROBE_BODY];
+            probe[..NONCE].copy_from_slice(challenge.body);
+            let request = self.frame(Kind::Confirm, &[&probe]);
+            self.send(&request).await;
+            let response = self.receive().await;
+            let ack = Frame::parse(&response).unwrap();
+            assert!(ack.kind == Kind::Registered);
+            assert_eq!(ack.body, probe);
+        }
+        async fn silent(&self) {
+            assert!(
+                timeout(
+                    Duration::from_millis(100),
+                    self.socket.recv_from(&mut [0; MAX_DATAGRAM])
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
+
+    async fn agent(app: &Router, device: &Value, relay: std::net::SocketAddr) -> Agent {
+        let path = "/api/v1/relay/session";
+        assert_eq!(
+            request(app, "POST", path, Some(token(device)), Value::Null)
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        let map = map(app, device).await;
+        assert_eq!(map["relay"]["port"], relay.port());
+        let (status, session) = request(app, "POST", path, Some(token(device)), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let session: Session = serde_json::from_value(session).unwrap();
+        assert_ne!(session.uplink, session.downlink);
+        assert!(session.valid_for_ms <= 30_000);
+        Agent {
+            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            relay,
+            session,
+            sender: Sender::default(),
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.lease_seconds = 30;
+    fixture.config.relay.enabled = true;
+    fixture.config.relay.listen = Some("127.0.0.1:0".parse().unwrap());
+    let coordinator = fixture.open().await;
+    let relay = coordinator.relay_addr().unwrap();
+    let app = coordinator.test_router();
+    let handle = axum_server::Handle::new();
+    let server = tokio::spawn(coordinator.serve(handle.clone()));
+    assert!(handle.listening().await.is_some());
+    let owner = user(&app, "relay-owner").await;
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/v1/relay/session",
+            Some(token(&owner)),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let a = device(&app, token(&owner), 71).await;
+    let b = device(&app, token(&owner), 72).await;
+    let a_key =
+        portal_net::validate::public_key(a["device"]["public_key"].as_str().unwrap()).unwrap();
+    let b_key =
+        portal_net::validate::public_key(b["device"]["public_key"].as_str().unwrap()).unwrap();
+    let mut wa = agent(&app, &a, relay).await;
+    let mut wb = agent(&app, &b, relay).await;
+    wa.register(Kind::Register).await;
+    wb.register(Kind::Register).await;
+    let packet = [17; 32];
+    let frame = wa.frame(Kind::Data, &[&b_key, &packet]);
+    wa.send(&frame).await;
+    wb.silent().await;
+    assert_eq!(
+        publish(&app, &b, 0, tcp_permissions(&a, &[22])).await.0,
+        StatusCode::OK
+    );
+
+    let signal = {
+        let app = app.clone();
+        let credential = token(&a).to_owned();
+        let destination = id(&b).to_owned();
+        tokio::spawn(async move {
+            request(
+                &app,
+                "POST",
+                "/api/v1/p2p/requests",
+                Some(&credential),
+                json!({"peer_device_id":destination}),
+            )
+            .await
+        })
+    };
+    let (status, batch) = request(
+        &app,
+        "GET",
+        "/api/v1/p2p/requests",
+        Some(token(&b)),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let incoming = &batch["requests"][0];
+    assert_eq!(incoming["relay_ready"], true);
+    assert_eq!(incoming["peer"]["endpoints"], json!([]));
+    let path = format!(
+        "/api/v1/p2p/requests/{}/response",
+        incoming["request_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        request(&app, "POST", &path, Some(token(&b)), json!({"accept":true}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, response) = signal.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["relay_ready"], true);
+
+    let frame = wa.frame(Kind::Data, &[&b_key, &packet]);
+    let mut bad_mac = frame.clone();
+    *bad_mac.last_mut().unwrap() ^= 1;
+    wa.send(&bad_mac).await;
+    wb.silent().await;
+    wa.send(&frame).await;
+    let result = wb.receive().await;
+    assert_eq!(
+        Frame::parse(&result).unwrap().data(),
+        Some((a_key, packet.as_slice()))
+    );
+    wa.send(&frame).await;
+    wb.silent().await;
+    let frame = wb.frame(Kind::Data, &[&a_key, &packet]);
+    wb.send(&frame).await;
+    let result = wa.receive().await;
+    assert_eq!(
+        Frame::parse(&result).unwrap().data(),
+        Some((b_key, packet.as_slice()))
+    );
+
+    let spoof = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let frame = wa.frame(Kind::Data, &[&b_key, &packet]);
+    spoof.send_to(&frame, relay).await.unwrap();
+    wb.silent().await;
+    wa.send(&frame).await;
+    wb.receive().await;
+    wa.socket = spoof;
+    wa.register(Kind::Keepalive).await;
+    let frame = wa.frame(Kind::Data, &[&b_key, &packet]);
+    wa.send(&frame).await;
+    wb.receive().await;
+
+    // A grant limited to a service needs a current advertisement. Withdrawing
+    // it closes forwarding without changing the registered UDP addresses.
+    let permissions =
+        json!({(a["device"]["public_key"].as_str().unwrap()): {"tcp":[],"services":["files"]}});
+    assert_eq!(publish(&app, &b, 1, permissions).await.0, StatusCode::OK);
+    let frame = wa.frame(Kind::Data, &[&b_key, &packet]);
+    wa.send(&frame).await;
+    wb.silent().await;
+    let services = "/api/v1/device/services";
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            services,
+            Some(token(&b)),
+            json!({"files": 8080})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let frame = wa.frame(Kind::Data, &[&b_key, &packet]);
+    wa.send(&frame).await;
+    wb.receive().await;
+    let unknown = wa.frame(Kind::Data, &[&[0; 32], &packet]);
+    wa.send(&unknown).await;
+    wb.silent().await;
+    let max_datagram = [0; PROBE_BODY - 32];
+    let mut oversized = wa.frame(Kind::Data, &[&b_key, &max_datagram]);
+    oversized.push(0);
+    wa.send(&oversized).await;
+    wb.silent().await;
+
+    // Keep delivering via the old registration until the new session is bound.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    map(&app, &a).await;
+    let (status, session) = request(
+        &app,
+        "POST",
+        "/api/v1/relay/session",
+        Some(token(&a)),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut renewed = Agent {
+        socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        relay,
+        session: serde_json::from_value(session).unwrap(),
+        sender: Sender::default(),
+    };
+    assert_ne!(renewed.session.id, wa.session.id);
+    let frame = wb.frame(Kind::Data, &[&a_key, &packet]);
+    wb.send(&frame).await;
+    wa.receive().await;
+    renewed.register(Kind::Register).await;
+    let frame = wb.frame(Kind::Data, &[&a_key, &packet]);
+    wb.send(&frame).await;
+    renewed.receive().await;
+    let frame = wa.frame(Kind::Data, &[&b_key, &packet]);
+    wa.send(&frame).await;
+    wb.receive().await;
+
+    assert_eq!(
+        request(&app, "PUT", services, Some(token(&b)), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let frame = renewed.frame(Kind::Data, &[&b_key, &packet]);
+    renewed.send(&frame).await;
+    wb.silent().await;
+    assert_eq!(publish(&app, &b, 2, json!({})).await.0, StatusCode::OK);
+    let frame = wa.frame(Kind::Data, &[&b_key, &packet]);
+    wa.send(&frame).await;
+    wb.silent().await;
+    let path = format!("/api/v1/devices/{}/token", id(&a));
+    assert_eq!(
+        request(&app, "POST", &path, Some(token(&owner)), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let heartbeat = wa.frame(Kind::Keepalive, &[&[0; NONCE]]);
+    wa.send(&heartbeat).await;
+    wa.silent().await;
+    let (_, health) = request(&app, "GET", "/health", None, Value::Null).await;
+    assert_eq!(health["relay"]["sessions"], 1);
+    assert_eq!(health["relay"]["drops"]["invalid_mac"], 1);
+    assert_eq!(health["relay"]["drops"]["replay"], 1);
+    assert_eq!(health["relay"]["drops"]["malformed"], 1);
+    handle.shutdown();
+    server.await.unwrap().unwrap();
+    let (_, health) = request(&app, "GET", "/health", None, Value::Null).await;
+    assert_eq!(health["relay"]["sessions"], 0);
+}
+
+#[tokio::test]
+async fn relay_rate_limiting_preserves_https_and_stun() {
+    use relay_protocol::{Kind, MAX_DATAGRAM, NONCE, Sender};
+    use std::net::UdpSocket;
+
+    let mut fixture = Fixture::new();
+    fixture.config.relay.enabled = true;
+    fixture.config.relay.listen = Some("127.0.0.1:0".parse().unwrap());
+    let coordinator = fixture.open().await;
+    let relay = coordinator.relay_addr().unwrap();
+    let stun = coordinator.stun_addr().unwrap();
+    let handle = axum_server::Handle::new();
+    let server = tokio::spawn(coordinator.serve(handle.clone()));
+    let https = handle.listening().await.unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(fixture.certificate.clone()).unwrap();
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let traffic = tokio::task::spawn_blocking(move || {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut buf = [0; MAX_DATAGRAM];
+        let frame = Sender::default()
+            .frame(&[0; 32], [0; 16], Kind::Register, &[&[0; NONCE]], &mut buf)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        for _ in 0..15_000 {
+            socket.send_to(frame, relay).unwrap();
+        }
+        let _ = started.send(());
+        while std::time::Instant::now() < deadline {
+            socket.send_to(frame, relay).unwrap();
+        }
+    });
+    waiting.await.unwrap();
+    assert_eq!(
+        timeout(
+            Duration::from_secs(2),
+            https_request(https, roots.clone(), "GET", "/health", "")
+        )
+        .await
+        .unwrap()
+        .0,
+        200
+    );
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let binding = [
+        0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ];
+    client.send_to(&binding, stun).await.unwrap();
+    let mut response = [0; 128];
+    let (len, from) = timeout(Duration::from_secs(2), client.recv_from(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from, stun);
+    assert_eq!(len, 32);
+    assert_eq!(response[8..20], binding[8..]);
+    traffic.await.unwrap();
+    let (_, health) = https_request(https, roots, "GET", "/health", "").await;
+    assert_eq!(health["relay"]["sessions"], 0);
+    assert!(health["relay"]["drops"]["rate_limited"].as_u64().unwrap() > 0);
+    handle.shutdown();
+    server.await.unwrap().unwrap();
+}

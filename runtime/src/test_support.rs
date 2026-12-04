@@ -36,6 +36,7 @@ impl TestCoordinator {
                 key_file: key,
             },
             stun: StunConfig::default(),
+            relay: Default::default(),
         };
         let coordinator = Coordinator::open(config).await.unwrap();
         let handle = axum_server::Handle::new();

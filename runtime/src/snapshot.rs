@@ -61,6 +61,8 @@ pub(crate) struct Network {
     pub coordinator_connected: bool,
     pub lease_active: bool,
     pub lease_remaining_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<&'static str>,
 }
 
 #[derive(Serialize)]

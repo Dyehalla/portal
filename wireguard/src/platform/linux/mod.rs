@@ -19,6 +19,7 @@ const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 
 pub(crate) struct PacketIo {
+    pub(crate) relay: Mutex<crate::relay::Relay>,
     pub(crate) discovery: Mutex<crate::discovery::Discovery>,
     udp_v4: Option<UdpSocket>,
     udp_v6: Option<UdpSocket>,
@@ -50,6 +51,7 @@ impl PacketIo {
         let (udp_v4, udp_v6, listen_addr) = bind_udp_pair(listen, dual_stack)?;
         let tun = open_tun(tun_name)?;
         Ok(Self {
+            relay: Mutex::default(),
             discovery: Mutex::new(crate::discovery::Discovery::new()),
             udp_v4,
             udp_v6,
@@ -72,6 +74,7 @@ impl PacketIo {
                 udp_v6: None,
                 listen_addr,
                 tun: unsafe { File::from_raw_fd(tun.into_raw_fd()) },
+                relay: Mutex::default(),
                 discovery: Mutex::new(crate::discovery::Discovery::new()),
                 wakes: Mutex::new(Vec::new()),
                 stopped: AtomicBool::new(false),
@@ -198,6 +201,42 @@ impl PacketIo {
             }
         }
         Ok(None)
+    }
+
+    pub(crate) fn relay_dont_fragment(&self, enabled: bool) -> io::Result<()> {
+        let value = if enabled {
+            libc::IP_PMTUDISC_DO
+        } else {
+            libc::IP_PMTUDISC_WANT
+        };
+        for (socket, level, option) in [
+            (
+                self.udp_v4.as_ref(),
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+            ),
+            (
+                self.udp_v6.as_ref(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+            ),
+        ] {
+            if let Some(socket) = socket {
+                if unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        level,
+                        option,
+                        (&value as *const i32).cast(),
+                        4,
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Send one datagram through the socket matching the endpoint's address family.

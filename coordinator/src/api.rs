@@ -30,6 +30,7 @@ struct ApiState {
     incoming_polls: KeyedLimiter,
     signaling: Signaling,
     stun: Option<StunService>,
+    relay: Option<(RelayService, crate::relay::Shared)>,
 }
 
 impl ApiState {
@@ -40,13 +41,34 @@ impl ApiState {
         self.db.call(operation).await
     }
 
-    async fn network_map(&self, credential: Credential) -> Result<NetworkMap> {
+    async fn network_map(
+        &self,
+        credential: Credential,
+    ) -> Result<(NetworkMap, std::time::Instant)> {
         let lease_seconds = self.lease_seconds;
-        let mut map = self
-            .call(move |store| store.network_map(credential, lease_seconds))
-            .await?;
+        self.call(move |store| store.network_map(credential, lease_seconds))
+            .await
+    }
+
+    fn issue_map(
+        &self,
+        credential: Credential,
+        (mut map, deadline): (NetworkMap, std::time::Instant),
+    ) -> Result<Json<NetworkMap>> {
         map.stun = self.stun.clone();
-        Ok(map)
+        if let Some((descriptor, relay)) = &self.relay {
+            let key = portal_net::validate::public_key(&map.device.public_key)
+                .map_err(|_| Error::internal())?;
+            if relay.lock().lease(
+                key,
+                map.device.public_key.clone(),
+                credential.hash,
+                deadline,
+            ) {
+                map.relay = Some(descriptor.clone());
+            }
+        }
+        Ok(Json(map))
     }
 }
 
@@ -62,12 +84,13 @@ impl FromRequestParts<ApiState> for Auth {
     }
 }
 
-/// One coordinator process owns one network. Packet forwarding belongs to agents.
+/// One coordinator process owns one network.
 pub struct Coordinator {
     listen: std::net::SocketAddr,
     tls: RustlsConfig,
     state: ApiState,
     stun: Option<crate::stun::Server>,
+    relay: Option<crate::relay::Server>,
 }
 
 impl Coordinator {
@@ -95,11 +118,32 @@ impl Coordinator {
                 })
             })
             .transpose()?;
-        let store_config = config.clone();
-        let db =
-            tokio::task::spawn_blocking(move || Store::open(&store_config).and_then(Database::new))
+        let relay = if config.relay.enabled {
+            let mut addr = config.listen;
+            addr.set_port(3479);
+            Some(
+                crate::relay::Server::bind(
+                    config.relay.listen.unwrap_or(addr),
+                    config.relay.endpoints.clone(),
+                )
                 .await
-                .map_err(|_| "coordinator initialization failed".to_owned())??;
+                .map_err(|e| format!("could not bind coordinator relay UDP socket: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let relay_service = relay
+            .as_ref()
+            .map(|server| (server.descriptor.clone(), server.shared()));
+        let store_relay = relay_service.as_ref().map(|(_, relay)| relay.clone());
+        let store_config = config.clone();
+        let db = tokio::task::spawn_blocking(move || {
+            let mut store = Store::open(&store_config)?;
+            store.relay = store_relay;
+            Database::new(store)
+        })
+        .await
+        .map_err(|_| "coordinator initialization failed".to_owned())??;
         let state = ApiState {
             db,
             lease_seconds: config.lease_seconds,
@@ -108,18 +152,21 @@ impl Coordinator {
             incoming_polls: KeyedLimiter::new(128),
             signaling: Signaling::new(),
             stun: stun_service,
+            relay: relay_service,
         };
         Ok(Self {
             listen: config.listen,
             tls,
             state,
             stun,
+            relay,
         })
     }
 
     fn router(&self) -> Router {
         Router::new()
             .route("/health", get(health))
+            .route("/api/v1/relay/session", post(relay_session))
             .route("/api/v1/users", post(register_user).get(find_user))
             .route("/api/v1/registration", post(register_retryable))
             .route("/api/v1/enrollment", post(enroll_retryable))
@@ -172,6 +219,12 @@ impl Coordinator {
             .and_then(|server| server.local_addr().ok())
     }
 
+    pub fn relay_addr(&self) -> Option<std::net::SocketAddr> {
+        self.relay
+            .as_ref()
+            .and_then(|server| server.local_addr().ok())
+    }
+
     pub async fn serve(self, handle: Handle<std::net::SocketAddr>) -> std::io::Result<()> {
         let router = self.router();
         let https = axum_server::bind_rustls(self.listen, self.tls)
@@ -183,7 +236,14 @@ impl Coordinator {
                 None => std::future::pending().await,
             }
         };
+        let relay = async {
+            if let Some(relay) = self.relay {
+                relay.run().await;
+            }
+            std::future::pending::<()>().await;
+        };
         tokio::select! {
+            _ = relay => unreachable!(),
             result = https => result,
             result = discovery => { handle.shutdown(); result }
         }
@@ -207,8 +267,23 @@ async fn limit_requests(State(state): State<ApiState>, request: Request, next: N
 
 async fn health(State(state): State<ApiState>) -> Result<Json<serde_json::Value>> {
     state.call(|store| store.revision()).await?;
+    let relay = state.relay.as_ref().map_or_else(
+        || serde_json::json!({"status":"disabled"}),
+        |(_, relay)| relay.health(),
+    );
+    Ok(Json(serde_json::json!({
+        "status":"ok", "protocol_version":PROTOCOL_VERSION, "relay": relay,
+    })))
+}
+
+async fn relay_session(
+    State(state): State<ApiState>,
+    Auth(credential): Auth,
+) -> Result<Json<relay_protocol::Session>> {
     Ok(Json(
-        serde_json::json!({"status":"ok", "protocol_version":PROTOCOL_VERSION}),
+        state
+            .call(move |store| store.relay_session(credential))
+            .await?,
     ))
 }
 
@@ -456,13 +531,16 @@ async fn network_map(
     )?;
     let snapshot = state.network_map(credential).await?;
     if wait.expired()
-        || query.after != Some(snapshot.revision)
-        || query.generation.as_deref() != Some(snapshot.generation.as_str())
+        || query.after != Some(snapshot.0.revision)
+        || query.generation.as_deref() != Some(snapshot.0.generation.as_str())
     {
-        return Ok(Json(snapshot));
+        return state.issue_map(credential, snapshot);
     }
     let _permit = state.map_polls.acquire(credential.hash)?;
-    Ok(Json(wait.recheck(|| state.network_map(credential)).await?))
+    state.issue_map(
+        credential,
+        wait.recheck(|| state.network_map(credential)).await?,
+    )
 }
 
 async fn request_connection(

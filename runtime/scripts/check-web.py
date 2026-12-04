@@ -301,6 +301,9 @@ def run(browser, base):
     state['data']['peers'][0]['path'] = 'direct'
     browser.js("document.getElementById('refresh').click()")
     browser.wait("document.getElementById('connection-status').textContent.includes('Прямой')", 'snapshot reports background connection independently of the command')
+    state['data']['peers'][0]['path'] = 'relayed'
+    browser.js("document.getElementById('refresh').click()")
+    browser.wait("document.getElementById('connection-status').textContent.includes('UDP-реле') && document.getElementById('connection-card').classList.contains('connected')", 'snapshot reports a confirmed relay connection')
     Path('/tmp/portal-live-redesign.png').write_bytes(base64.b64decode(browser.call('WebDriver:TakeScreenshot', {'full': True})['value']))
     browser.call('WebDriver:Refresh')
     browser.wait("!document.getElementById('app').hidden", 'session restored after reload')

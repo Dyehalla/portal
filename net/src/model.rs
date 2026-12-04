@@ -155,6 +155,20 @@ pub struct StunService {
     pub endpoints: Vec<SocketAddr>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayService {
+    pub version: u8,
+    pub port: u16,
+    #[serde(default)]
+    pub endpoints: Vec<SocketAddr>,
+}
+
+impl RelayService {
+    pub fn supported(&self) -> bool {
+        self.version == relay_protocol::VERSION
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NetworkMap {
     pub protocol_version: u32,
@@ -165,10 +179,18 @@ pub struct NetworkMap {
     pub expires_at: u64,
     #[serde(default)]
     pub stun: Option<StunService>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayService>,
     pub user: User,
     pub device: Device,
     pub policy: DevicePolicy,
     pub peers: Vec<Peer>,
+}
+
+impl NetworkMap {
+    pub fn supported_relay(&self) -> Option<&RelayService> {
+        self.relay.as_ref().filter(|relay| relay.supported())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,6 +217,8 @@ pub struct ConnectionInfo {
     /// Existing permissions for the direction requester -> destination.
     pub permissions: PeerPermissions,
     pub target_policy_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ready: Option<bool>,
     pub expires_at: u64,
 }
 

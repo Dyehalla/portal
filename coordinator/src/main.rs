@@ -42,6 +42,10 @@ async fn serve_ready(config: Config, coordinator: Coordinator) -> Result<(), Str
         .stun_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|| "disabled".into());
+    let relay = coordinator
+        .relay_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "disabled".into());
     let handle = axum_server::Handle::new();
     let server = coordinator.serve(handle.clone());
     tokio::pin!(server);
@@ -49,7 +53,7 @@ async fn serve_ready(config: Config, coordinator: Coordinator) -> Result<(), Str
         result = &mut server => return result.map_err(|e| e.to_string()),
         listening = handle.listening() => {
             let listening = listening.ok_or("HTTPS listener did not start")?;
-            println!("READY https={} stun_udp={} admin_token_file={}", listening, stun, token_path.display());
+            println!("READY https={} stun_udp={} relay_udp={} admin_token_file={}", listening, stun, relay, token_path.display());
         }
     }
     tokio::select! {

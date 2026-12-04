@@ -76,16 +76,7 @@ pub fn lease_deadline(map: &NetworkMap, request_started: Instant) -> Result<Inst
     Ok(deadline)
 }
 
-/// Validate the entire map before changing host or WireGuard state. Local inbound
-/// grants are intersected with confirmed bindings; ownership never grants traffic.
-pub fn validate_service_ports(ports: &ServicePorts) -> Result<(), &'static str> {
-    if ports.values().any(|port| *port == 0)
-        || validate::validate_service_ids(ports.keys().map(String::as_str)).is_err()
-    {
-        return Err("invalid service inventory");
-    }
-    Ok(())
-}
+pub use crate::validate::validate_service_ports;
 
 pub fn coordinator_time(map: &NetworkMap, received_at: Instant) -> Result<u64, String> {
     let elapsed = received_at.elapsed().as_secs();
@@ -153,6 +144,12 @@ pub fn compile_with_service_ports(
             return Err("invalid coordinator STUN port".into());
         }
         validate_endpoints(&stun.endpoints)?;
+    }
+    if let Some(relay) = map.supported_relay() {
+        if relay.port == 0 {
+            return Err("invalid coordinator relay port".into());
+        }
+        validate_endpoints(&relay.endpoints)?;
     }
     validate_device(&map.device)?;
     if normalize_permissions(map.policy.permissions.clone())? != map.policy.permissions {
@@ -287,6 +284,11 @@ pub fn validate_signal_at(
         return Err("P2P signal changes a peer identity".into());
     }
     validate_endpoints(&signal.peer.endpoints)?;
+    if signal.peer.endpoints.is_empty()
+        && !(signal.relay_ready == Some(true) && map.supported_relay().is_some())
+    {
+        return Err("P2P signal has no usable transport".into());
+    }
     let allowed = if incoming {
         local.get(&key_hex(&key)).cloned().unwrap_or_default()
     } else {
@@ -343,6 +345,7 @@ mod tests {
             generated_at: unix_now().unwrap(),
             expires_at: unix_now().unwrap() + 30,
             stun: None,
+            relay: None,
             user: User {
                 id: "owner".into(),
                 name: "owner".into(),
@@ -381,6 +384,31 @@ mod tests {
             endpoints: vec!["0.0.0.0:3478".parse().unwrap()],
         });
         assert!(compile(&map, &Permissions::new(), own, None).is_err());
+    }
+
+    #[test]
+    fn relay_descriptor_preserves_compatibility_and_validates_supported_version() {
+        let mut map = map();
+        let own = public_key(&map.device.public_key).unwrap();
+        let old_json = serde_json::to_value(&map).unwrap();
+        assert!(old_json.get("relay").is_none());
+        assert!(
+            serde_json::from_value::<NetworkMap>(old_json)
+                .unwrap()
+                .relay
+                .is_none()
+        );
+        map.relay = Some(RelayService {
+            version: u8::MAX,
+            port: 0,
+            endpoints: vec![],
+        });
+        assert!(map.supported_relay().is_none());
+        assert!(compile(&map, &map.policy.permissions, own, None).is_ok());
+        map.relay.as_mut().unwrap().version = relay_protocol::VERSION;
+        assert!(compile(&map, &map.policy.permissions, own, None).is_err());
+        map.relay.as_mut().unwrap().port = 3479;
+        assert!(compile(&map, &map.policy.permissions, own, None).is_ok());
     }
 
     #[test]
@@ -555,6 +583,7 @@ mod tests {
                 services: Default::default(),
             },
             target_policy_revision: map.policy.revision,
+            relay_ready: None,
             expires_at: unix_now().unwrap() + 10,
         };
         assert!(validate_signal(&signal, &map, &map.policy.permissions, true).is_ok());

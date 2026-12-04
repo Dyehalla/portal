@@ -190,7 +190,7 @@ impl ApiState {
         &self,
         device_id: &str,
         id: &str,
-        direct: bool,
+        require_path: bool,
     ) -> Result<SocketAddr, (StatusCode, &'static str)> {
         self.runtime
             .lock()
@@ -200,7 +200,7 @@ impl ApiState {
                     "runtime state is unavailable",
                 )
             })?
-            .remote_service(device_id, id, direct)
+            .remote_service(device_id, id, require_path)
             .map_err(|error| match error {
                 ServiceTargetError::Forbidden => (
                     StatusCode::FORBIDDEN,
@@ -210,9 +210,10 @@ impl ApiState {
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Сервис недоступен на этом устройстве",
                 ),
-                ServiceTargetError::NoPath => {
-                    (StatusCode::BAD_GATEWAY, "Нет прямого пути до устройства")
-                }
+                ServiceTargetError::NoPath => (
+                    StatusCode::BAD_GATEWAY,
+                    "Нет подтверждённого пути до устройства",
+                ),
             })
     }
 

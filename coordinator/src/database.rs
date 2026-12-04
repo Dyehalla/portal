@@ -31,6 +31,7 @@ impl Database {
         let revision = store
             .revision()
             .map_err(|_| "could not read network revision")?;
+        store.sync_relay();
         let (sender, mut receiver) = mpsc::channel::<Job>(128);
         let (changes, change_receiver) = watch::channel(revision);
         let worker = std::thread::Builder::new()
@@ -72,7 +73,10 @@ impl Database {
             .as_ref()
             .expect("live database sender")
             .try_send(Box::new(move |store| {
-                let _ = sender.send(operation(store));
+                let result = operation(store);
+                // Install committed permissions before releasing the HTTP response.
+                store.sync_relay();
+                let _ = sender.send(result);
             }))
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => Error::busy(),

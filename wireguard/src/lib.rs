@@ -7,7 +7,9 @@ mod access;
 mod device;
 mod discovery;
 mod path;
+mod relay;
 pub use path::PeerPath;
+pub use relay_protocol::{Session as RelaySession, TUN_MTU as RELAY_TUN_MTU};
 mod platform;
 mod runtime;
 

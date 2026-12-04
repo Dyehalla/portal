@@ -19,6 +19,8 @@ pub struct Config {
     pub tls: TlsConfig,
     #[serde(default)]
     pub stun: StunConfig,
+    #[serde(default)]
+    pub relay: RelayConfig,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -44,6 +46,14 @@ impl Default for StunConfig {
             endpoints: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayConfig {
+    pub enabled: bool,
+    pub listen: Option<SocketAddr>,
+    pub endpoints: Vec<SocketAddr>,
 }
 
 fn default_v4() -> Ipv4Net {
@@ -84,6 +94,12 @@ impl Config {
             .map_err(|_| "STUN endpoints must contain at most eight unicast IP:port addresses")?;
         if !self.stun.enabled && (!self.stun.endpoints.is_empty() || self.stun.listen.is_some()) {
             return Err("disabled STUN must not specify listen or endpoints".into());
+        }
+        portal_net::validate::validate_endpoints(&self.relay.endpoints)
+            .map_err(|_| "relay endpoints must contain at most eight unicast IP:port addresses")?;
+        if !self.relay.enabled && (!self.relay.endpoints.is_empty() || self.relay.listen.is_some())
+        {
+            return Err("disabled relay must not specify listen or endpoints".into());
         }
         if self.state_dir.as_os_str().is_empty() {
             return Err("state_dir is required".into());
