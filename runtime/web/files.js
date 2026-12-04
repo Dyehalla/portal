@@ -1,4 +1,9 @@
-export function filesScreen({$, api, showError, toast, serviceDataAvailable, session, token}) {
+export function filesScreen({$, localServiceSettings, serviceDataAvailable, token}) {
+  const settings = localServiceSettings("files", {
+    endpoint: "local-files",
+    field: "root_dir",
+    confirmation: "Папка обмена сохранена",
+  });
   let filePath = [];
   let fileListing = null;
 
@@ -89,49 +94,6 @@ export function filesScreen({$, api, showError, toast, serviceDataAvailable, ses
       if (fileListing === listing) fileListing = null;
     }
   }
-  $("files-settings-open").addEventListener("click", async () => {
-    const current = session();
-    const button = $("files-settings-open");
-    button.disabled = true;
-    try {
-      const settings = await api("local-files");
-      if (current !== session()) return;
-      $("files-root").value = settings.root_dir;
-      $("files-root").readOnly = false;
-      $("files-settings-save").disabled = false;
-      $("files-settings-close").disabled = false;
-      showError($("files-settings-error"), "");
-      $("files-settings-dialog").showModal();
-    } catch (error) {
-      if (current === session()) toast(error.message, true);
-    } finally {
-      if (current === session()) button.disabled = false;
-    }
-  });
-  $("files-settings-close").addEventListener("click", () => $("files-settings-dialog").close());
-  $("files-settings-dialog").addEventListener("cancel", (event) => {
-    if ($("files-settings-save").disabled) event.preventDefault();
-  });
-  $("files-settings-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const save = $("files-settings-save");
-    if (save.disabled) return;
-    const input = $("files-root");
-    const close = $("files-settings-close");
-    const current = session();
-    save.disabled = close.disabled = input.readOnly = true;
-    showError($("files-settings-error"), "");
-    try {
-      await api("local-files", { root_dir: input.value });
-      if (current !== session()) return;
-      $("files-settings-dialog").close();
-      toast("Папка обмена сохранена");
-    } catch (error) {
-      if (current === session()) showError($("files-settings-error"), error.message);
-    } finally {
-      if (current === session()) save.disabled = close.disabled = input.readOnly = false;
-    }
-  });
   $("files-device").addEventListener("change", () => {
     resetFiles();
     updateControls();
@@ -156,14 +118,10 @@ export function filesScreen({$, api, showError, toast, serviceDataAvailable, ses
     id: "files",
     name: "File Explorer",
     updateControls,
-    render(snapshot) {
-      $("files-settings-open").hidden = !snapshot.files?.enabled;
-    },
+    render: settings.render,
     reset() {
       resetFiles();
-      $("files-settings-dialog").close();
-      $("files-settings-open").disabled = false;
-      $("files-root").value = "";
+      settings.reset();
     },
     unavailable() {
       resetFiles();

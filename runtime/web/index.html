@@ -226,11 +226,14 @@
             </div>
           </section>
           <section id="terminal" class="page" aria-labelledby="terminal-title" hidden>
-            <div class="page-heading"><div><h1 id="terminal-title">Удалённый терминал</h1><p class="subtitle">Сессия проходит через локальный агент и защищённый туннель Portal.</p></div></div>
+            <div class="page-heading">
+              <div><h1 id="terminal-title">Удалённый терминал</h1><p class="subtitle">Сессия проходит через локальный агент и защищённый туннель Portal.</p></div>
+              <button id="terminal-settings-open" class="button secondary" type="button" aria-haspopup="dialog" hidden>Вход на это устройство</button>
+            </div>
             <div class="diagnostic-card terminal-card">
               <form id="terminal-form" class="terminal-toolbar">
                 <label>Устройство<select id="terminal-device" required><option value="">Выберите устройство</option></select></label>
-                <label>Пользователь<input id="terminal-user" value="portal" maxlength="32" autocomplete="off" /></label>
+                <label>Имя на удалённом устройстве<input id="terminal-user" value="portal" maxlength="32" autocomplete="off" spellcheck="false" /></label>
                 <button class="button primary" id="terminal-open" type="submit" disabled>Открыть сессию</button>
                 <button class="button secondary" id="terminal-close" type="button" disabled>Закрыть</button>
               </form>
@@ -288,6 +291,20 @@
         </main>
       </div>
 
+      <dialog id="terminal-settings-dialog" aria-labelledby="terminal-settings-title">
+        <div class="dialog-heading">
+          <h2 id="terminal-settings-title">Вход в терминал этого устройства</h2>
+          <button id="terminal-settings-close" class="icon-button" type="button" aria-label="Закрыть">×</button>
+        </div>
+        <form id="terminal-settings-form">
+          <label for="terminal-login-user" class="rule-field">Имя пользователя Linux
+            <input id="terminal-login-user" name="user" type="text" maxlength="32" autocomplete="off" spellcheck="false" autofocus required />
+          </label>
+          <p class="scope-note">Укажите существующую учётную запись Linux. Для входа нужны разрешение на терминал в Portal и SSH-ключ, разрешённый для этой учётной записи.</p>
+          <p id="terminal-settings-error" class="form-error" role="alert" hidden></p>
+          <button id="terminal-settings-save" class="button primary" type="submit">Сохранить</button>
+        </form>
+      </dialog>
       <dialog id="files-settings-dialog" aria-labelledby="files-settings-title">
         <div class="dialog-heading">
           <h2 id="files-settings-title">Папка обмена на этом устройстве</h2>
@@ -295,7 +312,7 @@
         </div>
         <form id="files-settings-form">
           <label for="files-root" class="rule-field">Абсолютный путь
-            <input id="files-root" type="text" autocomplete="off" spellcheck="false" autofocus required />
+            <input id="files-root" name="root_dir" type="text" autocomplete="off" spellcheck="false" autofocus required />
           </label>
           <p class="scope-note">Укажите существующую папку. Её содержимое будет доступно устройствам с разрешением на обмен файлами.</p>
           <p id="files-settings-error" class="form-error" role="alert" hidden></p>

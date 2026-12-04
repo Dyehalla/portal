@@ -63,9 +63,11 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith('/api/'):
-            if self.path == '/api/v1/local-files':
+            if self.path in ('/api/v1/local-files', '/api/v1/local-terminal'):
                 if not self.authorized():
                     return self.reply(401, {'message': 'invalid token'})
+                if self.path == '/api/v1/local-terminal':
+                    return self.reply(200, {'user': state['terminal_user']})
                 return self.reply(200, {'root_dir': state['file_root']})
             if self.path == '/api/v1/account':
                 if not self.authorized():
@@ -85,6 +87,12 @@ class Handler(SimpleHTTPRequestHandler):
             if not body['root_dir'].startswith('/'):
                 return self.reply(400, {'message': 'Введите абсолютный путь'})
             state['file_root'] = body['root_dir']
+            return self.reply(200, body)
+        if self.path == '/api/v1/local-terminal':
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if body['user'] == 'root':
+                return self.reply(400, {'message': 'Вход с UID 0 запрещён'})
+            state['terminal_user'] = body['user']
             return self.reply(200, body)
         if self.path.startswith('/api/v1/account'):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -219,6 +227,20 @@ def run(browser, base):
     browser.wait("document.getElementById('files-settings-dialog').open && document.getElementById('files-root').value === '/srv/Новые файлы'", 'reopening settings shows the stored path')
     browser.js("document.getElementById('files-settings-close').click()")
     browser.open_page('terminal')
+    browser.wait("document.getElementById('terminal-settings-open').hidden", 'terminal settings require an enabled local terminal')
+    state['data']['terminal'] = {'enabled': True}
+    state['terminal_user'] = 'portal'
+    browser.js("document.getElementById('refresh').click()")
+    browser.wait("!document.getElementById('terminal-settings-open').hidden", 'enabled local terminal exposes login settings')
+    browser.js("document.getElementById('terminal-settings-open').click()")
+    browser.wait("document.getElementById('terminal-settings-dialog').open && document.getElementById('terminal-login-user').value === 'portal'", 'terminal settings show the current login')
+    browser.js("document.getElementById('terminal-login-user').value='root';document.getElementById('terminal-settings-form').requestSubmit()")
+    browser.wait("!document.getElementById('terminal-settings-error').hidden && !document.getElementById('terminal-settings-save').disabled", 'terminal settings display rejected login')
+    browser.js("document.getElementById('terminal-login-user').value='operator';document.getElementById('terminal-settings-form').requestSubmit()")
+    browser.wait("!document.getElementById('terminal-settings-dialog').open && document.getElementById('toast').textContent === 'Пользователь терминала сохранён'", 'terminal settings confirm the save')
+    browser.js("document.getElementById('terminal-settings-open').click()")
+    browser.wait("document.getElementById('terminal-settings-dialog').open && document.getElementById('terminal-login-user').value === 'operator' && document.getElementById('terminal-user').value === 'portal'", 'stored incoming login is separate from the remote login field')
+    browser.js("document.getElementById('terminal-settings-close').click()")
     browser.wait("document.querySelector('#terminal-device option[value=server]:enabled')", 'running terminal with permission is selectable')
     browser.js("const select=document.getElementById('terminal-device');select.value='server';select.dispatchEvent(new Event('change'))")
     browser.wait("!document.getElementById('terminal-open').disabled", 'selecting the available service enables the terminal action')

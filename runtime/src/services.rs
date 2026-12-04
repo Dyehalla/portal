@@ -56,6 +56,13 @@ impl Services {
         })
     }
 
+    pub(crate) fn get_mut<T: NetworkService>(&mut self) -> Option<&mut T> {
+        self.0.iter_mut().find_map(|service| {
+            let supervisor: &mut dyn Any = service.supervisor.as_mut();
+            supervisor.downcast_mut()
+        })
+    }
+
     pub(crate) fn running(&self) -> ServicePorts {
         self.0
             .iter()

@@ -64,6 +64,38 @@ impl TerminalSupervisor {
         &self.config.user
     }
 
+    pub(crate) fn load_saved_user(path: &Path) -> Result<Option<String>, String> {
+        if !path.try_exists().map_err(|error| error.to_string())? {
+            return Ok(None);
+        }
+        let bytes = crate::private_file::read(path, 1024)?;
+        let user: String = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid saved terminal user: {error}"))?;
+        if !valid_user_name(&user) || user == "root" {
+            return Err("invalid saved terminal user".into());
+        }
+        Ok(Some(user))
+    }
+
+    pub(crate) fn set_user(
+        &mut self,
+        user: &str,
+        save: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        validate_login_account(user)?;
+        if self.user() == user {
+            return Ok(());
+        }
+        // Stop accepting new connections with the old AllowUsers before persisting the change.
+        // If saving fails, the supervisor can restart with the old configuration.
+        self.shutdown()?;
+        save(user)?;
+        self.config.user = user.to_owned();
+        self.last_exit = None;
+        self.restart_after = None;
+        Ok(())
+    }
+
     pub(crate) fn last_exit(&self) -> Option<&str> {
         self.last_exit.as_deref()
     }
@@ -274,6 +306,72 @@ pub(crate) fn valid_user_name(user: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
 }
 
+fn validate_login_account(user: &str) -> Result<(), String> {
+    if !valid_user_name(user) {
+        return Err("Некорректное имя пользователя Linux".into());
+    }
+    let account = Command::new("getent")
+        .args(["--", "passwd", user])
+        .output()
+        .map_err(|error| format!("Не удалось проверить учётную запись Linux: {error}"))?;
+    let entry = String::from_utf8_lossy(&account.stdout);
+    let mut fields = entry.split(':');
+    let name = fields.next();
+    let uid = fields.nth(1).and_then(|value| value.parse::<u32>().ok());
+    if !account.status.success() || name != Some(user) || uid.is_none() {
+        return Err("Учётная запись Linux с таким именем не найдена".into());
+    }
+    if uid == Some(0) {
+        return Err("Вход в терминал под учётной записью с UID 0 запрещён".into());
+    }
+    Ok(())
+}
+
 pub(crate) mod session;
 
 pub(crate) mod api;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn terminal_user_update_persists_and_changes_the_ssh_allow_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("runtime.json");
+        fs::write(
+            &config_path,
+            r#"{"terminal":{"host_key_dir":"ssh","listen_port":32222},"files":{"root_dir":"/srv/shared"}}"#,
+        )
+        .unwrap();
+        let config = crate::FileConfig::load(&config_path).unwrap();
+        let mut terminal = TerminalSupervisor::new(config.terminal);
+        let save = |user: &str| crate::FileConfig::save_terminal_user(&config_path, user);
+        assert!(terminal.set_user("root", save).is_err());
+        assert!(terminal.set_user("invalid user", save).is_err());
+        assert!(
+            terminal
+                .set_user("nobody", |_| Err("write failed".into()))
+                .is_err()
+        );
+        assert_eq!(terminal.user(), "portal");
+
+        terminal.set_user("nobody", save).unwrap();
+        assert_eq!(terminal.user(), "nobody");
+        let reloaded = crate::FileConfig::load(&config_path).unwrap();
+        assert_eq!(reloaded.terminal.user, "nobody");
+        assert_eq!(reloaded.terminal.listen_port, 32222);
+        assert_eq!(reloaded.files.root_dir, Path::new("/srv/shared"));
+
+        fs::create_dir(&reloaded.terminal.host_key_dir).unwrap();
+        let host_key = reloaded.terminal.host_key_dir.join("ssh_host_ed25519_key");
+        fs::write(&host_key, "").unwrap();
+        fs::set_permissions(&host_key, fs::Permissions::from_mode(0o600)).unwrap();
+        terminal
+            .prepare_config(&["10.0.0.1".parse().unwrap()])
+            .unwrap();
+        let sshd_config = fs::read_to_string(&terminal.config_file).unwrap();
+        assert!(sshd_config.lines().any(|line| line == "AllowUsers nobody"));
+    }
+}

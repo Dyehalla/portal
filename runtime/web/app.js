@@ -1418,7 +1418,69 @@ $("request-access-form").addEventListener("submit", async event => {
   finally { if (current === session) $("request-access-submit").disabled = false; }
 });
 
-const screenContext = {$, api, showError, toast, serviceDataAvailable, session: () => session, token: () => token};
+function localServiceSettings(id, {endpoint, field, confirmation}) {
+  const open = $(`${id}-settings-open`);
+  const dialog = $(`${id}-settings-dialog`);
+  const form = $(`${id}-settings-form`);
+  const input = form.elements.namedItem(field);
+  const errorNote = $(`${id}-settings-error`);
+  const close = $(`${id}-settings-close`);
+  const save = $(`${id}-settings-save`);
+
+  function setSaving(saving) {
+    save.disabled = close.disabled = input.readOnly = saving;
+  }
+
+  open.addEventListener("click", async () => {
+    const current = session;
+    open.disabled = true;
+    try {
+      const settings = await api(endpoint);
+      if (current !== session || open.hidden) return;
+      input.value = settings[field];
+      showError(errorNote, "");
+      dialog.showModal();
+    } catch (error) {
+      if (current === session) toast(error.message, true);
+    } finally {
+      if (current === session) open.disabled = false;
+    }
+  });
+  close.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("cancel", (event) => {
+    if (save.disabled) event.preventDefault();
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const current = session;
+    setSaving(true);
+    showError(errorNote, "");
+    try {
+      await api(endpoint, {[field]: input.value});
+      if (current !== session) return;
+      dialog.close();
+      toast(confirmation);
+    } catch (error) {
+      if (current === session) showError(errorNote, error.message);
+    } finally {
+      if (current === session) setSaving(false);
+    }
+  });
+  return {
+    render(snapshot) {
+      open.hidden = !snapshot[id]?.enabled;
+    },
+    reset() {
+      dialog.close();
+      open.disabled = false;
+      input.value = "";
+      setSaving(false);
+    },
+  };
+}
+
+const screenContext = {$, api, localServiceSettings, serviceDataAvailable, session: () => session, token: () => token};
 const terminalScreen = terminalScreenModule(screenContext);
 const serviceScreens = [terminalScreen, filesScreenModule(screenContext)];
 const serviceNames = new Map(serviceScreens.map(({id, name}) => [id, name]));

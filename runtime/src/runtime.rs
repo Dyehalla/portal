@@ -47,6 +47,7 @@ pub(crate) struct Runtime {
     running_services: ServicePorts,
     config_file: Option<PathBuf>,
     file_root_settings: Option<PathBuf>,
+    terminal_user_settings: Option<PathBuf>,
 }
 
 /// Create the WireGuard device, configure its host interface, serve the local API, and clean up.
@@ -127,19 +128,25 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
     }
 
     let tun_name = options.tun_name.clone();
-    let file_root_settings = if options.config_file.is_none() {
-        options
-            .web_profile_file
-            .as_ref()
-            .map(|path| path.with_extension("files-root.json"))
-    } else {
-        None
-    };
+    let settings_profile = options
+        .web_profile_file
+        .as_ref()
+        .filter(|_| options.config_file.is_none());
+    let file_root_settings = settings_profile.map(|path| path.with_extension("files-root.json"));
     if let Some(path) = &file_root_settings {
         match FileServiceSupervisor::load_saved_root(path) {
             Ok(Some(root)) => options.files.root_dir = root,
             Ok(None) => {}
             Err(error) => eprintln!("portal: files: {error}"),
+        }
+    }
+    let terminal_user_settings =
+        settings_profile.map(|path| path.with_extension("terminal-user.json"));
+    if let Some(path) = &terminal_user_settings {
+        match TerminalSupervisor::load_saved_user(path) {
+            Ok(Some(user)) => options.terminal.user = user,
+            Ok(None) => {}
+            Err(error) => eprintln!("portal: terminal: {error}"),
         }
     }
     let services = if access_control.is_some() {
@@ -166,6 +173,7 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
         running_services: ServicePorts::new(),
         config_file: options.config_file,
         file_root_settings,
+        terminal_user_settings,
     };
     let listen_address = runtime
         .device
@@ -296,6 +304,32 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
 }
 
 impl Runtime {
+    pub(crate) fn terminal_user(&self) -> Result<&str, String> {
+        self.services
+            .get::<TerminalSupervisor>()
+            .map(TerminalSupervisor::user)
+            .ok_or_else(|| "Терминал отключён".into())
+    }
+
+    pub(crate) fn set_terminal_user(&mut self, user: &str) -> Result<(), String> {
+        let terminal = self
+            .services
+            .get_mut::<TerminalSupervisor>()
+            .ok_or("Терминал отключён")?;
+        terminal.set_user(user, |user| {
+            if let Some(path) = &self.config_file {
+                crate::FileConfig::save_terminal_user(path, user)
+            } else {
+                let path = self
+                    .terminal_user_settings
+                    .as_deref()
+                    .ok_or("Агент запущен без постоянных настроек")?;
+                let bytes = serde_json::to_vec(user).map_err(|error| error.to_string())?;
+                crate::private_file::write(path, &bytes, false)
+            }
+        })
+    }
+
     pub(crate) fn file_root(&self) -> Result<PathBuf, String> {
         Ok(self
             .services

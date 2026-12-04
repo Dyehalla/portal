@@ -9,7 +9,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{
-        State,
+        DefaultBodyLimit, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{StatusCode, header::CONTENT_TYPE},
@@ -27,7 +27,7 @@ use tokio::{
 };
 
 use crate::{
-    api::{ApiState, api_error},
+    api::{ApiState, MAX_REQUEST_BYTES, api_error},
     management::CommandResponse,
 };
 
@@ -38,7 +38,48 @@ pub(crate) struct Sessions {
 }
 
 pub(crate) fn protected_routes() -> Router<ApiState> {
-    Router::new().route("/api/v1/terminal/session", post(create_terminal_session))
+    Router::new()
+        .route("/api/v1/terminal/session", post(create_terminal_session))
+        .route(
+            "/api/v1/local-terminal",
+            get(local_terminal_settings)
+                .post(save_local_terminal_settings)
+                .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalTerminalSettings {
+    user: String,
+}
+
+async fn local_terminal_settings(
+    State(state): State<ApiState>,
+) -> Result<Json<LocalTerminalSettings>, (StatusCode, Json<CommandResponse>)> {
+    let runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Агент недоступен"))?;
+    let user = runtime
+        .terminal_user()
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, &error))?
+        .to_owned();
+    Ok(Json(LocalTerminalSettings { user }))
+}
+
+async fn save_local_terminal_settings(
+    State(state): State<ApiState>,
+    Json(settings): Json<LocalTerminalSettings>,
+) -> Result<Json<LocalTerminalSettings>, (StatusCode, Json<CommandResponse>)> {
+    let user = settings.user.trim().to_owned();
+    state
+        .runtime
+        .lock()
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Агент недоступен"))?
+        .set_terminal_user(&user)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, &error))?;
+    Ok(Json(LocalTerminalSettings { user }))
 }
 
 pub(crate) fn public_routes() -> Router<ApiState> {

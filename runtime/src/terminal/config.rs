@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// SSH terminal service configuration. The service is supervised by Portal and
 /// binds only to the virtual addresses assigned by the coordinator.
@@ -20,7 +20,7 @@ impl Default for TerminalConfig {
             enabled: true,
             listen_port: 2222,
             user: "portal".into(),
-            authorized_keys_file: "/etc/portal/authorized_keys".into(),
+            authorized_keys_file: Self::HOME_AUTHORIZED_KEYS_FILE.into(),
             host_key_dir: "/etc/portal/ssh".into(),
             max_sessions: 8,
             idle_timeout_seconds: 900,
@@ -29,6 +29,12 @@ impl Default for TerminalConfig {
 }
 
 impl TerminalConfig {
+    const HOME_AUTHORIZED_KEYS_FILE: &str = "%h/.ssh/portal_authorized_keys";
+
+    pub(super) fn has_home_authorized_keys_file(&self) -> bool {
+        self.authorized_keys_file == Path::new(Self::HOME_AUTHORIZED_KEYS_FILE)
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         if self.listen_port == 0
             || self.max_sessions == 0

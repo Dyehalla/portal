@@ -1,4 +1,9 @@
-export function terminalScreen({$, api, serviceDataAvailable, session}) {
+export function terminalScreen({$, api, localServiceSettings, serviceDataAvailable, session}) {
+  const settings = localServiceSettings("terminal", {
+    endpoint: "local-terminal",
+    field: "user",
+    confirmation: "Пользователь терминала сохранён",
+  });
   let terminalSocket = null;
   let terminalInstance = null;
   let terminalOpening = false;
@@ -87,7 +92,11 @@ export function terminalScreen({$, api, serviceDataAvailable, session}) {
   return {
     id: "terminal",
     name: "Удалённый терминал",
-    reset: closeTerminal,
+    render: settings.render,
+    reset() {
+      closeTerminal();
+      settings.reset();
+    },
     updateControls,
     unavailable() {
       if (!terminalSocket) terminalStatus("Терминал недоступен", true);

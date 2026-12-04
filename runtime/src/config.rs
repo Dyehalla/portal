@@ -130,16 +130,19 @@ impl FileConfig {
         let mut config: Self =
             serde_json::from_slice(&bytes).map_err(|e| format!("invalid runtime config: {e}"))?;
         let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let configured_terminal_keys = !config.terminal.has_home_authorized_keys_file();
         for value in [
             &mut config.private_key_file,
             &mut config.api_token_file,
             &mut config.coordinator.credential_file,
             &mut config.coordinator.policy_file,
             &mut config.coordinator.map_file,
-            &mut config.terminal.authorized_keys_file,
             &mut config.terminal.host_key_dir,
             &mut config.files.root_dir,
-        ] {
+        ]
+        .into_iter()
+        .chain(configured_terminal_keys.then_some(&mut config.terminal.authorized_keys_file))
+        {
             if value.is_relative() {
                 *value = base.join(&*value);
             }
@@ -176,10 +179,12 @@ impl FileConfig {
             &config.coordinator.credential_file,
             &config.coordinator.policy_file,
             &config.coordinator.map_file,
-            &config.terminal.authorized_keys_file,
             &config.coordinator.credential_file.with_extension("lock"),
             &path.to_path_buf(),
-        ] {
+        ]
+        .into_iter()
+        .chain(configured_terminal_keys.then_some(&config.terminal.authorized_keys_file))
+        {
             let absolute = if file.is_absolute() {
                 file.clone()
             } else {
@@ -226,47 +231,58 @@ impl FileConfig {
     }
 
     pub(crate) fn save_file_root(path: &Path, root: &Path) -> Result<(), String> {
-        let result = (|| {
-            // Write through an existing config symlink so its target and relative paths stay intact.
-            let path = path.canonicalize()?;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                return Err(std::io::Error::other("ожидался обычный файл конфигурации"));
-            }
-            let mut config: serde_json::Value = serde_json::from_reader(file)?;
-            let files = config
-                .as_object_mut()
-                .ok_or_else(|| std::io::Error::other("ожидался объект конфигурации"))?
-                .entry("files")
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-                .as_object_mut()
-                .filter(|files| {
-                    files
-                        .get("enabled")
-                        .is_none_or(|enabled| enabled.as_bool() == Some(true))
-                })
-                .ok_or_else(|| std::io::Error::other("файловый сервис отключён в конфигурации"))?;
-            files.insert("root_dir".into(), serde_json::to_value(root)?);
+        Self::save_service_setting(path, "files", "root_dir", root)
+            .map_err(|error| format!("Не удалось сохранить папку обмена: {error}"))
+    }
 
-            let mut temp =
-                tempfile::NamedTempFile::new_in(path.parent().expect("config directory"))?;
-            serde_json::to_writer_pretty(&mut temp, &config)?;
-            temp.write_all(b"\n")?;
-            let temp_metadata = temp.as_file().metadata()?;
-            if (temp_metadata.uid(), temp_metadata.gid()) != (metadata.uid(), metadata.gid()) {
-                fchown(temp.as_file(), Some(metadata.uid()), Some(metadata.gid()))?;
-            }
-            temp.as_file().set_permissions(metadata.permissions())?;
-            temp.as_file().sync_all()?;
-            temp.persist(path)?;
-            Ok::<(), std::io::Error>(())
-        })();
-        result.map_err(|error| format!("Не удалось сохранить папку обмена: {error}"))
+    pub(crate) fn save_terminal_user(path: &Path, user: &str) -> Result<(), String> {
+        Self::save_service_setting(path, "terminal", "user", user)
+            .map_err(|error| format!("Не удалось сохранить пользователя терминала: {error}"))
+    }
+
+    fn save_service_setting(
+        path: &Path,
+        section: &str,
+        key: &str,
+        value: impl serde::Serialize,
+    ) -> Result<(), std::io::Error> {
+        // Write through an existing config symlink so its target and relative paths stay intact.
+        let path = path.canonicalize()?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::other("ожидался обычный файл конфигурации"));
+        }
+        let mut config: serde_json::Value = serde_json::from_reader(file)?;
+        let service = config
+            .as_object_mut()
+            .ok_or_else(|| std::io::Error::other("ожидался объект конфигурации"))?
+            .entry(section)
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .filter(|service| {
+                service
+                    .get("enabled")
+                    .is_none_or(|enabled| enabled.as_bool() == Some(true))
+            })
+            .ok_or_else(|| std::io::Error::other("сервис отключён в конфигурации"))?;
+        service.insert(key.into(), serde_json::to_value(value)?);
+
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().expect("config directory"))?;
+        serde_json::to_writer_pretty(&mut temp, &config)?;
+        temp.write_all(b"\n")?;
+        let temp_metadata = temp.as_file().metadata()?;
+        if (temp_metadata.uid(), temp_metadata.gid()) != (metadata.uid(), metadata.gid()) {
+            fchown(temp.as_file(), Some(metadata.uid()), Some(metadata.gid()))?;
+        }
+        temp.as_file().set_permissions(metadata.permissions())?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
     }
 }
 
@@ -361,6 +377,10 @@ mod tests {
         )
         .unwrap();
         let config = FileConfig::load(&path).unwrap();
+        assert_eq!(
+            config.terminal.authorized_keys_file,
+            Path::new("%h/.ssh/portal_authorized_keys")
+        );
         assert_eq!(config.private_key_file, directory.path().join("state/key"));
         assert_eq!(
             config.coordinator.policy_file,
@@ -369,6 +389,18 @@ mod tests {
         assert_eq!(
             config.api_token_file,
             PathBuf::from(defaults::API_TOKEN_FILE)
+        );
+        std::fs::write(
+            &path,
+            r#"{"terminal":{"authorized_keys_file":"state/authorized_keys"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            FileConfig::load(&path)
+                .unwrap()
+                .terminal
+                .authorized_keys_file,
+            directory.path().join("state/authorized_keys")
         );
         for invalid in [
             r#"{"worker":1}"#,
