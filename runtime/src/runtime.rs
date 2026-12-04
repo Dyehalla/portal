@@ -46,6 +46,7 @@ pub(crate) struct Runtime {
     services: Services,
     running_services: ServicePorts,
     config_file: Option<PathBuf>,
+    file_root_settings: Option<PathBuf>,
 }
 
 /// Create the WireGuard device, configure its host interface, serve the local API, and clean up.
@@ -126,7 +127,26 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
     }
 
     let tun_name = options.tun_name.clone();
-    let services = Services::built_in(options.terminal, options.files);
+    let file_root_settings = if options.config_file.is_none() {
+        options
+            .web_profile_file
+            .as_ref()
+            .map(|path| path.with_extension("files-root.json"))
+    } else {
+        None
+    };
+    if let Some(path) = &file_root_settings {
+        match FileServiceSupervisor::load_saved_root(path) {
+            Ok(Some(root)) => options.files.root_dir = root,
+            Ok(None) => {}
+            Err(error) => eprintln!("portal: files: {error}"),
+        }
+    }
+    let services = if access_control.is_some() {
+        Services::built_in(options.terminal, options.files)
+    } else {
+        Services::default()
+    };
     let runtime = Runtime {
         managed: None,
         web_setup: options.web_profile_file.is_some(),
@@ -145,6 +165,7 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
         services,
         running_services: ServicePorts::new(),
         config_file: options.config_file,
+        file_root_settings,
     };
     let listen_address = runtime
         .device
@@ -288,11 +309,18 @@ impl Runtime {
             .services
             .get::<FileServiceSupervisor>()
             .ok_or("Файловый сервис отключён")?;
-        let config_file = self
-            .config_file
-            .as_deref()
-            .ok_or("Агент запущен без файла конфигурации")?;
-        files.set_root_dir(config_file, &root)
+        files.set_root_dir(&root, |root| {
+            if let Some(path) = &self.config_file {
+                crate::FileConfig::save_file_root(path, root)
+            } else {
+                let path = self
+                    .file_root_settings
+                    .as_deref()
+                    .ok_or("Агент запущен без постоянных настроек")?;
+                let bytes = serde_json::to_vec(root).map_err(|error| error.to_string())?;
+                crate::private_file::write(path, &bytes, false)
+            }
+        })
     }
 
     fn reconcile_services(&mut self) -> Result<(), String> {

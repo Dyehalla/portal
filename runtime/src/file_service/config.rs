@@ -17,9 +17,9 @@ pub struct FileServiceConfig {
 impl Default for FileServiceConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             listen_port: 2223,
-            root_dir: "/srv/portal-files".into(),
+            root_dir: Self::DEFAULT_ROOT_DIR.into(),
             user: "portal-files".into(),
             read_only: true,
             max_connections: 4,
@@ -30,6 +30,8 @@ impl Default for FileServiceConfig {
 }
 
 impl FileServiceConfig {
+    pub(crate) const DEFAULT_ROOT_DIR: &str = "/srv/portal-files";
+
     pub(super) fn validate(&self) -> Result<(), String> {
         if self.enabled
             && (self.listen_port == 0

@@ -240,10 +240,15 @@ impl FileConfig {
             }
             let mut config: serde_json::Value = serde_json::from_reader(file)?;
             let files = config
-                .get_mut("files")
-                .and_then(serde_json::Value::as_object_mut)
+                .as_object_mut()
+                .ok_or_else(|| std::io::Error::other("ожидался объект конфигурации"))?
+                .entry("files")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
                 .filter(|files| {
-                    files.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+                    files
+                        .get("enabled")
+                        .is_none_or(|enabled| enabled.as_bool() == Some(true))
                 })
                 .ok_or_else(|| std::io::Error::other("файловый сервис отключён в конфигурации"))?;
             files.insert("root_dir".into(), serde_json::to_value(root)?);
@@ -330,12 +335,14 @@ mod tests {
         );
         assert_eq!(empty.mtu, defaults::MTU);
         assert!(empty.dual_stack && empty.auto_routes);
+        assert!(empty.terminal.enabled && empty.files.enabled && empty.files.read_only);
         assert!(empty.workers.is_none() && empty.handshake_rate_limit.is_none());
         assert_eq!(empty.coordinator.url, defaults::COORDINATOR_URL);
         assert!(empty.coordinator.endpoints.is_empty() && empty.coordinator.ca_file.is_none());
-        let partial: FileConfig = serde_json::from_str(r#"{"tun_name":"test0","dual_stack":false,"coordinator":{"url":"https://example.test:9443"}}"#).unwrap();
+        let partial: FileConfig = serde_json::from_str(r#"{"tun_name":"test0","dual_stack":false,"coordinator":{"url":"https://example.test:9443"},"terminal":{"enabled":false},"files":{"enabled":false}}"#).unwrap();
         assert_eq!(partial.tun_name, "test0");
         assert!(!partial.dual_stack);
+        assert!(!partial.terminal.enabled && !partial.files.enabled);
         assert_eq!(partial.listen, empty.listen);
         assert_eq!(partial.coordinator.url, "https://example.test:9443");
         assert_eq!(

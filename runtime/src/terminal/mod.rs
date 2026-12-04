@@ -132,7 +132,9 @@ impl TerminalSupervisor {
     }
 
     fn prepare_config(&self, addresses: &[IpAddr]) -> Result<(), String> {
-        validate_user(&self.config.user)?;
+        if !valid_user_name(&self.config.user) {
+            return Err("terminal user must be a simple system account name".into());
+        }
         fs::create_dir_all(&self.config.host_key_dir)
             .map_err(|e| format!("could not create SSH host-key directory: {e}"))?;
         #[cfg(unix)]
@@ -270,20 +272,6 @@ pub(crate) fn valid_user_name(user: &str) -> bool {
         && user
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-}
-
-fn validate_user(user: &str) -> Result<(), String> {
-    if !valid_user_name(user) {
-        return Err("terminal user must be a simple system account name".into());
-    }
-    let status = Command::new("id")
-        .args(["-u", "--", user])
-        .status()
-        .map_err(|e| format!("could not inspect terminal user: {e}"))?;
-    if !status.success() {
-        return Err(format!("terminal user `{user}` does not exist"));
-    }
-    Ok(())
 }
 
 pub(crate) mod session;

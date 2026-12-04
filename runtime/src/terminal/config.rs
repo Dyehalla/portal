@@ -17,7 +17,7 @@ pub struct TerminalConfig {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             listen_port: 2222,
             user: "portal".into(),
             authorized_keys_file: "/etc/portal/authorized_keys".into(),

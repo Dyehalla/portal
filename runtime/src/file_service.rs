@@ -1,4 +1,6 @@
 //! A small, sandboxed WebDAV service bound to Portal virtual addresses.
+use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -75,9 +77,27 @@ impl FileServiceSupervisor {
     pub(crate) fn root_dir(&self) -> PathBuf {
         self.config.borrow().root_dir.clone()
     }
-    pub(crate) fn set_root_dir(&self, config_file: &Path, path: &Path) -> Result<PathBuf, String> {
+
+    pub(crate) fn load_saved_root(path: &Path) -> Result<Option<PathBuf>, String> {
+        if !path.try_exists().map_err(|error| error.to_string())? {
+            return Ok(None);
+        }
+        let bytes = crate::private_file::read(path, 64 * 1024)?;
+        let root: PathBuf = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid saved file service root: {error}"))?;
+        if !root.is_absolute() || root.parent().is_none() {
+            return Err("invalid saved file service root".into());
+        }
+        Ok(Some(root))
+    }
+
+    pub(crate) fn set_root_dir(
+        &self,
+        path: &Path,
+        save: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<PathBuf, String> {
         let root = validate_root(path)?;
-        crate::FileConfig::save_file_root(config_file, &root)?;
+        save(&root)?;
         self.config
             .send_modify(|config| Arc::make_mut(config).root_dir = root.clone());
         Ok(root)
@@ -86,7 +106,7 @@ impl FileServiceSupervisor {
         self.last_error.as_deref()
     }
     pub(crate) fn status(&self) -> &'static str {
-        if self.last_error.is_some() || !self.config.borrow().root_dir.is_dir() {
+        if self.last_error.is_some() {
             return "error";
         }
         if self.tasks.is_empty() {
@@ -107,9 +127,28 @@ impl FileServiceSupervisor {
             return Ok(());
         }
         let config = self.config.borrow();
-        if !config.root_dir.is_dir() {
+        let is_directory = if config.root_dir == Path::new(FileServiceConfig::DEFAULT_ROOT_DIR) {
+            match std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&config.root_dir)
+            {
+                Ok(()) => true,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    std::fs::symlink_metadata(&config.root_dir).is_ok_and(|info| info.is_dir())
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "could not create file service root {}: {error}",
+                        config.root_dir.display()
+                    ));
+                }
+            }
+        } else {
+            config.root_dir.is_dir()
+        };
+        if !is_directory {
             return Err(format!(
-                "file service root does not exist: {}",
+                "file service root is not a directory: {}",
                 config.root_dir.display()
             ));
         }
@@ -598,7 +637,7 @@ mod tests {
         }
         std::fs::write(
             &config_file,
-            r#"{"files":{"enabled":true,"root_dir":"original","listen_port":32223},"private_key_file":"state/key"}"#,
+            r#"{"files":{"root_dir":"original","listen_port":32223},"private_key_file":"state/key"}"#,
         )
         .unwrap();
         let files =
@@ -622,25 +661,25 @@ mod tests {
             body.to_owned()
         };
         assert_eq!(download().await, "old");
+        let save = |root: &Path| crate::FileConfig::save_file_root(&config_file, root);
         for invalid in [
             PathBuf::from("relative"),
             PathBuf::from("/"),
             old_root.join("missing"),
             new_root.join("shared.txt"),
         ] {
-            assert!(files.set_root_dir(&config_file, &invalid).is_err());
+            assert!(files.set_root_dir(&invalid, save).is_err());
         }
         assert!(
             files
-                .set_root_dir(&directory.path().join("missing.json"), &new_root)
+                .set_root_dir(&new_root, |root| {
+                    crate::FileConfig::save_file_root(&directory.path().join("missing.json"), root)
+                })
                 .is_err()
         );
         assert_eq!(files.root_dir(), old_root);
         assert_eq!(download().await, "old");
-        assert_eq!(
-            files.set_root_dir(&config_file, &new_root).unwrap(),
-            new_root
-        );
+        assert_eq!(files.set_root_dir(&new_root, save).unwrap(), new_root);
         assert_eq!(download().await, "new");
         let reloaded = crate::FileConfig::load(&config_file).unwrap();
         assert_eq!(reloaded.files.root_dir, new_root);

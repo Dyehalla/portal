@@ -16,6 +16,7 @@ import urllib.request
 from system_checks import BIN, enable_loopback, mount_private_system_paths, stop, wait_for
 
 mount_private_system_paths()
+subprocess.run(['mount', '-t', 'tmpfs', '-o', 'mode=755', 'tmpfs', '/srv'], check=True)
 Path('/etc/resolv.conf').write_text('nameserver 127.0.0.1\n')
 enable_loopback()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -58,13 +59,25 @@ with tempfile.TemporaryDirectory(prefix='portal-web-network-') as directory:
             agent = subprocess.Popen([str(BIN / 'portal'), 'start'], stdout=agent_log, stderr=agent_log)
             processes.append(agent)
             wait(lambda: api('snapshot')['setup_available'], 'unenrolled client serves panel with traffic closed')
-            key = api('snapshot')['interface']['public_key']
+            initial = api('snapshot')
+            key = initial['interface']['public_key']
+            assert initial['terminal']['enabled'] and initial['files']['enabled']
+            assert initial['files']['read_only'] and not initial['services']
+            assert not Path('/srv/portal-files').exists()
             account = api('account', {'address': '127.0.0.1:8443', 'user_name': 'web-owner', 'ca_pem': (state / 'ca.pem').read_text()})
             assert account['user']['name'] == 'web-owner' and account['needs_device']
             api('account/activate', {'name': 'web-laptop'})
             snapshot = wait(lambda: (value if (value := api('snapshot'))['mode'] == 'managed' else None), 'web enrollment applies real TUN configuration without restart')
             assert snapshot['interface']['public_key'] == key and snapshot['network']['lease_active']
             assert len(snapshot['interface']['addresses']) == 2
+            wait(lambda: api('snapshot')['services'].get('files') == 2223, 'default WebDAV starts and is advertised after enrollment')
+            default_root = Path('/srv/portal-files')
+            assert default_root.is_dir() and default_root.stat().st_mode & 0o777 == 0o700
+            assert api('local-files')['root_dir'] == str(default_root)
+            shared = state / 'shared'
+            shared.mkdir()
+            assert api('local-files', {'root_dir': str(shared)})['root_dir'] == str(shared)
+            assert not Path('/etc/portal/runtime.json').exists()
             account = api('account')
             assert len(account['devices']) == 1 and not account['needs_device']
             user_token = api('account/token', {})['message']
@@ -74,6 +87,7 @@ with tempfile.TemporaryDirectory(prefix='portal-web-network-') as directory:
             agent = subprocess.Popen([str(BIN / 'portal'), 'start'], stdout=agent_log, stderr=agent_log)
             processes.append(agent)
             wait(lambda: api('snapshot')['mode'] == 'managed', 'saved profile restores VPN before browser login')
+            assert api('local-files')['root_dir'] == str(shared)
             assert api('snapshot')['interface']['public_key'] == key
             account = api('account', {'address': '127.0.0.1:8443', 'token': user_token})
             assert len(account['devices']) == 1 and account['devices'][0]['id'] == device_id

@@ -355,6 +355,8 @@ def main(directory):
         run(BIN / "portal", "keygen", "--private-key-file", state / "device.key")
         write_json(state / "policy.json", {})
         config = {"tun_name": "portal0", "private_key_file": str(state / "device.key"), "listen": "0.0.0.0:51820", "workers": 2, "api_token_file": str(state / "api.token"), "coordinator": {"url": origin, "device_name": name, "credential_file": str(state / "device.json"), "policy_file": str(state / "policy.json"), "map_file": str(state / "map.json"), "ca_file": str(directory / "tls.pem"), "endpoints": [endpoint]}}
+        config["terminal"] = {"enabled": False}
+        config["files"] = {"enabled": False}
         if name == "b":
             shared = state / "shared"
             shared.mkdir(mode=0o700)
