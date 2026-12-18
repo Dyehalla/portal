@@ -15,6 +15,18 @@ pub(crate) struct Snapshot {
     pub stats: Stats,
     pub terminal: Option<Terminal>,
     pub files: Option<FileService>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnSnapshot>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct VpnSnapshot {
+    pub role: &'static str,
+    pub state: &'static str,
+    pub selected_exit_device_id: Option<String>,
+    pub uplink: Option<String>,
+    pub dns_ready: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -83,6 +95,8 @@ pub(crate) struct Peer {
     pub outgoing_tcp: Option<Vec<u16>>,
     pub outgoing_services: Option<BTreeSet<String>>,
     pub services: ServicePorts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<portal_net::model::ExitAdvertisement>,
     pub traffic: Option<Traffic>,
 }
 

@@ -507,11 +507,7 @@ fn shell_quote(path: &Path) -> String {
 }
 
 fn check_service_environment() -> Result<(), String> {
-    let uid = Command::new("id")
-        .arg("-u")
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !uid.status.success() || uid.stdout != b"0\n" {
+    if unsafe { libc::geteuid() } != 0 {
         return Err("Для установки системной службы запустите мастер через sudo. Для запуска в терминале root не нужен.".into());
     }
     if !Path::new("/run/systemd/system").is_dir() {
@@ -570,12 +566,16 @@ fn install_service(plan: &Plan) -> Result<(), String> {
         service_unit(&plan.directory).as_bytes(),
         0o644,
     )?;
+    let systemctl = ["/usr/bin/systemctl", "/bin/systemctl"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or("/usr/bin/systemctl");
     for args in [
         vec!["daemon-reload"],
         vec!["enable", "--now", UNIT],
         vec!["is-active", "--quiet", UNIT],
     ] {
-        let status = Command::new("systemctl")
+        let status = Command::new(systemctl)
             .args(&args)
             .status()
             .map_err(|e| format!("Не удалось вызвать systemctl: {e}"))?;
@@ -650,10 +650,14 @@ fn health(plan: &Plan) -> Result<(), String> {
     let connection =
         rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
     let mut stream = rustls::StreamOwned::new(connection, socket);
+    let host_header = if plan.host.contains(':') && !plan.host.starts_with('[') {
+        format!("[{}]", plan.host)
+    } else {
+        plan.host.clone()
+    };
     write!(
         stream,
-        "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        plan.host
+        "GET /health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
     )
     .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;

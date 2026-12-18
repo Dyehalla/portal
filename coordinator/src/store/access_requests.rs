@@ -150,6 +150,14 @@ impl Store {
                 mut permissions,
                 ..
             } = policy::owner_policy(&tx, &request.target.id)?;
+            permissions.retain(|key, _| {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE public_key=? AND revoked=0)",
+                    [key],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            });
             let entry = permissions
                 .entry(request.source.public_key.clone())
                 .or_default();

@@ -14,7 +14,8 @@ export function terminalScreen({$, api, localServiceSettings, serviceDataAvailab
   }
   function updateControls() {
     $("terminal-open").disabled =
-      !!terminalSocket || terminalOpening || !serviceDataAvailable() || !$("terminal-device").value;
+      !!terminalSocket || terminalOpening || !serviceDataAvailable() ||
+      !$("terminal-device").value;
   }
 
   function closeTerminal() {
@@ -30,13 +31,14 @@ export function terminalScreen({$, api, localServiceSettings, serviceDataAvailab
     event.preventDefault();
     if (!serviceDataAvailable() || terminalSocket || terminalOpening) return;
     const deviceId = $("terminal-device").value;
-    const user = $("terminal-user").value.trim() || "portal";
     if (!deviceId) return;
     const openingSession = session();
     terminalOpening = true;
     updateControls();
     terminalStatus("Проверяем разрешение и прямой путь…");
     try {
+      const data = await api("terminal/session", { device_id: deviceId });
+      if (openingSession !== session() || $("terminal-device").value !== deviceId) return;
       if (!terminalInstance) {
         terminalInstance = new window.Terminal({ convertEol: true, cursorBlink: true });
         terminalInstance.open($("terminal-screen"));
@@ -49,10 +51,9 @@ export function terminalScreen({$, api, localServiceSettings, serviceDataAvailab
         });
       }
       terminalInstance.clear();
-      const data = await api("terminal/session", { device_id: deviceId, user });
-      if (openingSession !== session() || $("terminal-device").value !== deviceId) return;
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
       const socket = new WebSocket(`${protocol}//${location.host}/api/v1/terminal/ws`);
+      let hadError = false;
       terminalSocket = socket;
       socket.binaryType = "arraybuffer";
       socket.onopen = () => {
@@ -67,13 +68,20 @@ export function terminalScreen({$, api, localServiceSettings, serviceDataAvailab
             const message = JSON.parse(event.data);
             if (message.type === "status") terminalStatus(message.status === "connected" ? "Подключено" : message.status);
             else if (message.type === "stderr") terminalInstance.write(message.data);
-            else if (message.type === "exit") { terminalStatus(`Сессия завершена (код ${message.status})`); closeTerminal(); }
-            else if (message.type === "error") { terminalStatus(message.message, true); closeTerminal(); }
+            else if (message.type === "exit") { terminalStatus(`Сессия завершена (код ${message.status})`, message.status !== 0); closeTerminal(); }
+            else if (message.type === "error") { hadError = true; terminalStatus(message.message, true); closeTerminal(); }
           } catch { terminalInstance.write(event.data); }
         } else terminalInstance.write(new Uint8Array(event.data));
       };
-      socket.onclose = () => { if (terminalSocket === socket) { terminalSocket = null; $("terminal-close").disabled = true; updateControls(); terminalStatus("Сессия закрыта"); } };
-      socket.onerror = () => terminalStatus("WebSocket терминала недоступен", true);
+      socket.onclose = () => {
+        if (terminalSocket === socket) {
+          terminalSocket = null;
+          $("terminal-close").disabled = true;
+          updateControls();
+          if (!hadError) terminalStatus("Сессия закрыта");
+        }
+      };
+      socket.onerror = () => { hadError = true; terminalStatus("WebSocket терминала недоступен", true); };
     } catch (error) {
       if (openingSession === session()) terminalStatus(error.message, true);
     } finally {

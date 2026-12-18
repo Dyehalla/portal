@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 #[derive(Debug)]
 pub enum PublicKeyError {
@@ -72,6 +72,20 @@ pub fn validate_service_ports(ports: &crate::model::ServicePorts) -> Result<(), 
         || validate_service_ids(ports.keys().map(String::as_str)).is_err()
     {
         return Err("invalid service inventory");
+    }
+    Ok(())
+}
+
+pub fn validate_exit_dns(dns: &[IpAddr]) -> Result<(), &'static str> {
+    if dns.len() > 4
+        || dns.iter().any(|ip| {
+            ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast() || v4.is_link_local())
+        })
+    {
+        return Err("invalid exit DNS addresses");
     }
     Ok(())
 }

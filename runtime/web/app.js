@@ -364,7 +364,7 @@ function currentDevice() {
     name: account?.devices.find(device => device.public_key === snapshot.interface.public_key)?.name || snapshot.network?.device_name || snapshot.interface.name,
     owned: true,
     local: true,
-    online: true,
+    online: !snapshot.network || snapshot.network.coordinator_connected,
     services: snapshot.services,
     allowed_ips: snapshot.interface.addresses,
   };
@@ -425,11 +425,12 @@ function pathLabel(peer) {
   );
 }
 function status(peer) {
+  const online = !stale && snapshot.healthy && !expired() && peer.online === true;
   const badge = element(
     "span",
-    `device-availability ${stale || !snapshot.healthy || expired() || peer.online !== true ? "offline" : ""}`,
+    `device-availability ${online ? "" : "offline"}`,
   );
-  badge.append(element("i", "dot"), document.createTextNode(peer.online === true ? "Онлайн" : "Оффлайн"));
+  badge.append(element("i", "dot"), document.createTextNode(online ? "Онлайн" : "Оффлайн"));
   return badge;
 }
 function details(target, entries) {
@@ -517,6 +518,7 @@ function render(data) {
   renderDiagnostics();
   renderPeers();
   renderServiceDevices();
+  renderVpnPage();
   updateLease();
 }
 function updateLease() {
@@ -525,6 +527,7 @@ function updateLease() {
     mapExpired = expired();
     renderMap();
     renderServiceDevices();
+    renderVpnPage();
   }
   const network = snapshot.network;
   showError(
@@ -618,6 +621,19 @@ function renderConnection() {
     ),
   );
   $("selected-access").textContent = peer ? accessLabel(peer) : "";
+  const vpn = snapshot.vpn;
+  const isSelectedExit = !!(peer?.device_id && vpn?.role === "client" && vpn.selected_exit_device_id === peer.device_id);
+  const canUseExit = !!(peer?.device_id && managed && peer.outgoing_services?.includes("exit") && peer.exit?.ipv4);
+  $("vpn-peer-controls").hidden = !(isSelectedExit || canUseExit);
+  if (!$("vpn-peer-controls").hidden) {
+    $("vpn-peer-status").textContent = isSelectedExit
+      ? `VPN: ${vpnStateLabel(vpn)}${vpn.reason ? ` · ${vpn.reason}` : ""}`
+      : "Доступен выход в интернет (IPv4)";
+    $("vpn-connect").hidden = isSelectedExit;
+    $("vpn-connect").disabled = vpn?.role === "exit" || !snapshot.healthy || expired() || stale;
+    $("vpn-disconnect").hidden = !isSelectedExit;
+  }
+  showError($("vpn-peer-error"), "");
   $("connection-stats").hidden = !peer;
   $("peer-tx").textContent = peer?.traffic ? bytes(peer.traffic.tx_bytes) : "—";
   $("peer-rx").textContent = peer?.traffic ? bytes(peer.traffic.rx_bytes) : "—";
@@ -667,7 +683,13 @@ function renderPeers() {
   document.querySelector(".nav-count").textContent = number.format(devices.length);
   $("device-list").replaceChildren(...peers.map((peer) => peerButton(peer)));
   const local = snapshot.interface;
-  $("current-device").replaceChildren(element("h2", "", nameOf(currentDevice())), element("p", "scope-note", "Ваше · Это устройство"), element("p", "scope-note", local.addresses.join(", ") || "Адреса ещё не назначены"), element("p", "scope-note", snapshot.healthy && !stale ? "Локальный агент работает" : "Нет свежих данных о локальном агенте"));
+  const currentNodes = [
+    element("h2", "", nameOf(currentDevice())),
+    element("p", "scope-note", "Ваше · Это устройство"),
+    element("p", "scope-note", local.addresses.join(", ") || "Адреса ещё не назначены"),
+    element("p", "scope-note", snapshot.healthy && !stale ? "Локальный агент работает" : "Нет свежих данных о локальном агенте"),
+  ];
+  $("current-device").replaceChildren(...currentNodes);
   if (account?.devices.some(d => d.public_key === local.public_key)) {
     const manage = element("button", "button secondary", "Параметры и разрешения"); manage.type = "button";
     manage.addEventListener("click", () => { selectedKey = local.public_key; $("rename-name").value = nameOf(selectedPeer()); renderConnection(); renderPeerDetails(); $("details-dialog").showModal(); });
@@ -787,6 +809,7 @@ function renderPeerDetails() {
     ["Работающие сервисы", serviceDataAvailable() && peer.services
       ? Object.entries(peer.services).map(([id, port]) => `${serviceNames.get(id) || id} · TCP ${port}`).join(", ") || "Нет"
       : "Нет данных"],
+    ["Выходной узел (VPN)", peer.exit?.ipv4 ? "Готов (IPv4)" : "Не активен"],
     ["Адреса Portal", peer.allowed_ips.join(", ") || "Не назначены"],
     ["UDP endpoint", peer.endpoint || "Не задан"],
     ["Исходящий TCP-доступ", ports(peer.outgoing_tcp)],
@@ -935,11 +958,13 @@ function isOwnDevice(device) {
   return !!account?.user && device.owner_user_id === account.user.id;
 }
 function registryPeer(device) {
-  return { public_key: device.public_key, device_id: device.id, name: device.name, owned: isOwnDevice(device), registryOnly: true, allowed_ips: [device.ipv4, device.ipv6], incoming_tcp: [], outgoing_tcp: [], path: "unknown" };
+  return { public_key: device.public_key, device_id: device.id, name: device.name, owned: isOwnDevice(device), online: device.online, registryOnly: true, allowed_ips: [device.ipv4, device.ipv6], incoming_tcp: [], outgoing_tcp: [], path: "unknown" };
 }
 function openDeviceDetails(key) {
   selectedKey = key;
-  $("rename-name").value = nameOf(selectedPeer());
+  const peer = selectedPeer();
+  if (!peer) return;
+  $("rename-name").value = nameOf(peer);
   renderConnection();
   renderPeerDetails();
   $("details-dialog").showModal();
@@ -993,7 +1018,7 @@ function renderMap() {
     devices: devices.map(device => ({id: device.public_key, name: nameOf(device), owned: device.owned,
       local: device.public_key === local, editable: !!device.owned && !!account?.user,
       owner: device.owned ? (account?.user?.name || snapshot.network.user_name) : "Другой владелец",
-      online: !stale && snapshot.healthy && !expired() && (device.public_key === local || device.online === true),
+      online: !stale && snapshot.healthy && !expired() && device.online === true,
     })),
     edges: [...edges.values()],
   });
@@ -1480,9 +1505,153 @@ function localServiceSettings(id, {endpoint, field, confirmation}) {
   };
 }
 
+function vpnStateLabel(vpn) {
+  return {
+    connecting: "Подключение",
+    active: "Активен",
+    blocked: "Интернет заблокирован",
+    disabled: "Отключён",
+  }[vpn?.state] || "Отключён";
+}
+let vpnBusy = false;
+function renderVpnPage() {
+  if (!snapshot) return;
+  const vpn = snapshot.vpn;
+  const managed = snapshot.mode === "managed" && !!vpn;
+  const available = managed && snapshot.healthy && !expired() && !stale;
+  const isClient = vpn?.role === "client";
+  const isExit = vpn?.role === "exit";
+
+  const select = $("vpn-device");
+  const previous = isClient && vpn.selected_exit_device_id ? vpn.selected_exit_device_id : select.value;
+  const options = [new Option("Выберите устройство", "")];
+  const exitPeers = (snapshot.peers || []).filter(peer => peer.device_id && (peer.outgoing_services?.includes("exit") || peer.exit?.ipv4));
+  let firstReady = "";
+  for (const peer of exitPeers) {
+    const allowed = !!peer.outgoing_services?.includes("exit");
+    const ready = !!peer.exit?.ipv4;
+    const usable = available && allowed && ready;
+    const suffix = !allowed ? " — нет разрешения «VPN-туннель»" : !ready ? " — выходной узел не включён" : "";
+    const option = new Option(`${nameOf(peer)}${suffix}`, peer.device_id);
+    option.disabled = !usable;
+    if (usable && !firstReady) firstReady = peer.device_id;
+    options.push(option);
+  }
+  select.replaceChildren(...options);
+  if (options.some(o => o.value === previous && (!o.disabled || isClient))) select.value = previous;
+  else if (!isClient && firstReady) select.value = firstReady;
+  else select.value = "";
+  select.disabled = vpnBusy || isClient || isExit || !available;
+
+  const selectedName = exitPeers.find(p => p.device_id === vpn?.selected_exit_device_id)
+    ? nameOf(exitPeers.find(p => p.device_id === vpn.selected_exit_device_id))
+    : vpn?.selected_exit_device_id || "";
+  $("vpn-page-connect").hidden = isClient;
+  $("vpn-page-connect").disabled = vpnBusy || isExit || !available || !select.value;
+  $("vpn-page-disconnect").hidden = !isClient;
+  $("vpn-page-disconnect").disabled = vpnBusy;
+  $("vpn-page-status").textContent = !managed
+    ? "VPN доступен только в управляемом режиме."
+    : isClient
+      ? `${vpnStateLabel(vpn)}${selectedName ? ` · ${selectedName}` : ""}${vpn.reason ? ` · ${vpn.reason}` : ""}`
+      : isExit
+        ? "Отключите режим выходного узла, чтобы подключаться к VPN с этого устройства."
+        : exitPeers.some(p => p.outgoing_services?.includes("exit") && p.exit?.ipv4)
+          ? "Отключён · Выберите устройство и нажмите «Подключить VPN»."
+          : "Нет доступных выходных узлов. Включите выходной узел на удалённом устройстве и выдайте разрешение «VPN-туннель».";
+
+  $("vpn-exit-toggle").textContent = isExit ? "Отключить выходной узел" : "Включить выходной узел";
+  $("vpn-exit-toggle").disabled = vpnBusy || isClient || !available;
+  $("vpn-exit-status").textContent = isExit
+    ? `Активен${vpn.uplink ? ` (интерфейс ${vpn.uplink})` : ""}`
+    : isClient
+      ? "Недоступно, пока активен VPN-клиент"
+      : "Не активен";
+}
+$("vpn-device").addEventListener("change", () => {
+  $("vpn-page-connect").disabled = vpnBusy || snapshot?.vpn?.role === "exit" || !$("vpn-device").value;
+});
+$("vpn-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const deviceId = $("vpn-device").value;
+  if (!deviceId || vpnBusy) return;
+  vpnBusy = true;
+  showError($("vpn-page-error"), "");
+  renderVpnPage();
+  try {
+    await api("command", { operation: "vpn_connect", device_id: deviceId });
+    toast("Подключение VPN…");
+    await refresh();
+  } catch (error) {
+    showError($("vpn-page-error"), error.message);
+  } finally {
+    vpnBusy = false;
+    renderVpnPage();
+  }
+});
+$("vpn-page-disconnect").addEventListener("click", async () => {
+  if (vpnBusy) return;
+  vpnBusy = true;
+  showError($("vpn-page-error"), "");
+  renderVpnPage();
+  try {
+    await api("command", { operation: "vpn_disconnect" });
+    toast("VPN отключён");
+    await refresh();
+  } catch (error) {
+    showError($("vpn-page-error"), error.message);
+  } finally {
+    vpnBusy = false;
+    renderVpnPage();
+  }
+});
+$("vpn-exit-toggle").addEventListener("click", async () => {
+  if (vpnBusy) return;
+  const enable = snapshot?.vpn?.role !== "exit";
+  vpnBusy = true;
+  showError($("vpn-exit-error"), "");
+  renderVpnPage();
+  try {
+    await api("command", { operation: "vpn_set_exit", enabled: enable, uplink: null });
+    toast(enable ? "Выходной узел включён" : "Выходной узел отключён");
+    await refresh();
+  } catch (error) {
+    showError($("vpn-exit-error"), error.message);
+  } finally {
+    vpnBusy = false;
+    renderVpnPage();
+  }
+});
+
+$("vpn-connect").addEventListener("click", async () => {
+  const peer = selectedPeer();
+  if (!peer?.device_id) return;
+  showError($("vpn-peer-error"), "");
+  try {
+    await api("command", { operation: "vpn_connect", device_id: peer.device_id });
+    toast(`Подключение VPN через ${nameOf(peer)}`);
+    await refresh();
+  } catch (error) {
+    showError($("vpn-peer-error"), error.message);
+  }
+});
+$("vpn-disconnect").addEventListener("click", async () => {
+  showError($("vpn-peer-error"), "");
+  try {
+    await api("command", { operation: "vpn_disconnect" });
+    toast("VPN отключён");
+    await refresh();
+  } catch (error) {
+    showError($("vpn-peer-error"), error.message);
+  }
+});
+
 const screenContext = {$, api, localServiceSettings, serviceDataAvailable, session: () => session, token: () => token};
 const terminalScreen = terminalScreenModule(screenContext);
 const serviceScreens = [terminalScreen, filesScreenModule(screenContext)];
-const serviceNames = new Map(serviceScreens.map(({id, name}) => [id, name]));
+const serviceNames = new Map([
+  ...serviceScreens.map(({id, name}) => [id, name]),
+  ["exit", "VPN-туннель (выход в интернет)"],
+]);
 
 restoreSession();

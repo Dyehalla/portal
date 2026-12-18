@@ -39,8 +39,15 @@ impl Database {
             .spawn(move || {
                 while let Some(job) = receiver.blocking_recv() {
                     job(&mut store);
-                    let Ok(revision) = store.revision() else {
-                        break;
+                    let revision = match store.revision() {
+                        Ok(revision) => revision,
+                        Err(error) => {
+                            eprintln!(
+                                "portal-coordinator: failed to read network revision: {}",
+                                error.message
+                            );
+                            continue;
+                        }
                     };
                     changes.send_if_modified(|current| {
                         if *current == revision {

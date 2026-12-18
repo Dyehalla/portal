@@ -8,13 +8,15 @@ use crate::api::LocalApi;
 use crate::file_service::FileServiceSupervisor;
 use crate::managed::{Agent, ManagedState, Prepared};
 use crate::management::ManagementRequest;
+use crate::platform::linux::vpn_client::PORTAL_FWMARK;
 use crate::platform::{HostPlatform, LinuxPlatform};
 use crate::services::Services;
 use crate::terminal::TerminalSupervisor;
+use crate::vpn::VpnManager;
 use crate::{InterfaceAddress, RuntimeConfig, SecretKey};
 use portal::{AccessControl, AllowedIp, Device, DeviceConfig, PeerConfig, PeerKey};
 use portal_net::{
-    model::{NetworkMap, Permissions, ServicePorts},
+    model::{NetworkMap, Permissions, PublishExit, ServicePorts},
     policy,
 };
 use zeroize::Zeroize;
@@ -26,6 +28,54 @@ struct PeerRecord {
     endpoint: Option<SocketAddr>,
     keepalive: Option<Duration>,
     allowed_ips: Vec<AllowedIp>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct RuntimeSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_user: Option<String>,
+}
+
+enum SettingsStore {
+    ConfigFile(PathBuf),
+    StateFile(PathBuf),
+}
+
+impl SettingsStore {
+    fn load_state(path: &std::path::Path) -> Result<RuntimeSettings, String> {
+        if !path.try_exists().map_err(|error| error.to_string())? {
+            return Ok(RuntimeSettings::default());
+        }
+        let bytes = crate::private_file::read(path, 64 * 1024)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid saved runtime settings: {error}"))
+    }
+
+    fn save_terminal_user(&self, user: &str) -> Result<(), String> {
+        match self {
+            Self::ConfigFile(path) => crate::FileConfig::save_terminal_user(path, user),
+            Self::StateFile(path) => {
+                let mut settings = Self::load_state(path).unwrap_or_default();
+                settings.terminal_user = Some(user.to_owned());
+                let bytes = serde_json::to_vec(&settings).map_err(|error| error.to_string())?;
+                crate::private_file::write(path, &bytes, false)
+            }
+        }
+    }
+
+    fn save_file_root(&self, root: &std::path::Path) -> Result<(), String> {
+        match self {
+            Self::ConfigFile(path) => crate::FileConfig::save_file_root(path, root),
+            Self::StateFile(path) => {
+                let mut settings = Self::load_state(path).unwrap_or_default();
+                settings.file_root = Some(root.to_path_buf());
+                let bytes = serde_json::to_vec(&settings).map_err(|error| error.to_string())?;
+                crate::private_file::write(path, &bytes, false)
+            }
+        }
+    }
 }
 
 pub(crate) struct Runtime {
@@ -45,9 +95,9 @@ pub(crate) struct Runtime {
     platform: Arc<dyn HostPlatform>,
     services: Services,
     running_services: ServicePorts,
-    config_file: Option<PathBuf>,
-    file_root_settings: Option<PathBuf>,
-    terminal_user_settings: Option<PathBuf>,
+    settings: Option<SettingsStore>,
+    vpn: VpnManager,
+    last_map_file: Option<PathBuf>,
 }
 
 /// Create the WireGuard device, configure its host interface, serve the local API, and clean up.
@@ -95,6 +145,9 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
     );
     device_config.dual_stack = options.dual_stack;
     device_config.access_control = access_control.clone();
+    if access_control.is_some() && unsafe { libc::geteuid() == 0 } {
+        device_config.fwmark = Some(PORTAL_FWMARK);
+    }
     if let Some(workers) = options.workers {
         device_config.workers = workers;
     }
@@ -128,32 +181,40 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
     }
 
     let tun_name = options.tun_name.clone();
-    let settings_profile = options
-        .web_profile_file
-        .as_ref()
-        .filter(|_| options.config_file.is_none());
-    let file_root_settings = settings_profile.map(|path| path.with_extension("files-root.json"));
-    if let Some(path) = &file_root_settings {
-        match FileServiceSupervisor::load_saved_root(path) {
-            Ok(Some(root)) => options.files.root_dir = root,
-            Ok(None) => {}
-            Err(error) => eprintln!("portal: files: {error}"),
+    let settings = if let Some(path) = options.config_file {
+        Some(SettingsStore::ConfigFile(path))
+    } else if let Some(profile) = &options.web_profile_file {
+        let state_path = profile.with_extension("settings.json");
+        match SettingsStore::load_state(&state_path) {
+            Ok(saved) => {
+                if let Some(root) = saved.file_root
+                    && root.is_absolute()
+                    && root.parent().is_some()
+                {
+                    options.files.root_dir = root;
+                }
+                if let Some(user) = saved.terminal_user
+                    && crate::terminal::valid_user_name(&user)
+                    && user != "root"
+                {
+                    options.terminal.user = user;
+                }
+            }
+            Err(error) => eprintln!("portal: settings: {error}"),
         }
-    }
-    let terminal_user_settings =
-        settings_profile.map(|path| path.with_extension("terminal-user.json"));
-    if let Some(path) = &terminal_user_settings {
-        match TerminalSupervisor::load_saved_user(path) {
-            Ok(Some(user)) => options.terminal.user = user,
-            Ok(None) => {}
-            Err(error) => eprintln!("portal: terminal: {error}"),
-        }
-    }
+        Some(SettingsStore::StateFile(state_path))
+    } else {
+        None
+    };
     let services = if access_control.is_some() {
         Services::built_in(options.terminal, options.files)
     } else {
         Services::default()
     };
+    let mut vpn = VpnManager::new(options.tun_name.clone());
+    if access_control.is_some() {
+        vpn.restore_from_state();
+    }
     let runtime = Runtime {
         managed: None,
         web_setup: options.web_profile_file.is_some(),
@@ -171,9 +232,9 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
         platform: Arc::clone(&platform),
         services,
         running_services: ServicePorts::new(),
-        config_file: options.config_file,
-        file_root_settings,
-        terminal_user_settings,
+        settings,
+        vpn,
+        last_map_file: None,
     };
     let listen_address = runtime
         .device
@@ -224,7 +285,7 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
             };
         }
     };
-    let mut agent_task = agent.map(|agent| tokio::spawn(agent.run()));
+    let mut agent_task = agent.map(Agent::spawn);
 
     println!(
         "READY tun={} listen={} public_key={} api={} token_file={}",
@@ -269,16 +330,6 @@ async fn run_device_async(mut options: RuntimeConfig) -> Result<(), String> {
         if agent_task.as_ref().is_some_and(|t| t.is_finished()) {
             let task = agent_task.take().expect("agent task present");
             let _ = task.await;
-            if let Some(access) = &access_control {
-                access.block();
-            }
-            if let Ok(mut runtime) = runtime.lock() {
-                if let Some(state) = &mut runtime.managed {
-                    state.connected = false;
-                    state.deadline = Instant::now();
-                }
-            }
-            eprintln!("portal: network agent stopped; account management remains available");
         }
         tokio::time::sleep(LOOP_INTERVAL).await;
     }
@@ -312,22 +363,15 @@ impl Runtime {
     }
 
     pub(crate) fn set_terminal_user(&mut self, user: &str) -> Result<(), String> {
+        let store = self
+            .settings
+            .as_ref()
+            .ok_or("Агент запущен без постоянных настроек")?;
         let terminal = self
             .services
             .get_mut::<TerminalSupervisor>()
             .ok_or("Терминал отключён")?;
-        terminal.set_user(user, |user| {
-            if let Some(path) = &self.config_file {
-                crate::FileConfig::save_terminal_user(path, user)
-            } else {
-                let path = self
-                    .terminal_user_settings
-                    .as_deref()
-                    .ok_or("Агент запущен без постоянных настроек")?;
-                let bytes = serde_json::to_vec(user).map_err(|error| error.to_string())?;
-                crate::private_file::write(path, &bytes, false)
-            }
-        })
+        terminal.set_user(user, |user| store.save_terminal_user(user))
     }
 
     pub(crate) fn file_root(&self) -> Result<PathBuf, String> {
@@ -339,22 +383,15 @@ impl Runtime {
     }
 
     pub(crate) fn set_file_root(&mut self, root: PathBuf) -> Result<PathBuf, String> {
+        let store = self
+            .settings
+            .as_ref()
+            .ok_or("Агент запущен без постоянных настроек")?;
         let files = self
             .services
             .get::<FileServiceSupervisor>()
             .ok_or("Файловый сервис отключён")?;
-        files.set_root_dir(&root, |root| {
-            if let Some(path) = &self.config_file {
-                crate::FileConfig::save_file_root(path, root)
-            } else {
-                let path = self
-                    .file_root_settings
-                    .as_deref()
-                    .ok_or("Агент запущен без постоянных настроек")?;
-                let bytes = serde_json::to_vec(root).map_err(|error| error.to_string())?;
-                crate::private_file::write(path, &bytes, false)
-            }
-        })
+        files.set_root_dir(&root, |root| store.save_file_root(root))
     }
 
     fn reconcile_services(&mut self) -> Result<(), String> {
@@ -365,26 +402,104 @@ impl Runtime {
         self.services.reconcile(&addresses);
         let running = self.services.running();
         if running != self.running_services {
-            let compiled = policy::compile_with_service_ports(
-                &state.map,
-                &state.local,
-                self.device.as_ref().expect("running device").public_key(),
-                None,
-                &running,
-                state.map_received_at,
-            )?;
-            self.access_control
-                .as_ref()
-                .expect("managed access control")
-                .update(compiled.rules, state.deadline, |changed| {
-                    if changed {
-                        self.discard_peer_queues()?;
-                    }
-                    Ok(())
-                })?;
             self.running_services = running;
+            if let (Some(state), Some(map_file)) = (self.managed.as_ref(), self.last_map_file.clone())
+            {
+                let map = state.map.clone();
+                let local = state.local.clone();
+                let deadline = state.deadline;
+                self.apply_managed_map(map, local, deadline, &map_file)?;
+            }
+        }
+        if let Some(exit_id) = self.vpn.selected_exit_device_id().map(str::to_owned)
+            && let Some(state) = &self.managed
+        {
+            let lease_active = state.lease_active(Instant::now());
+            let connected = state
+                .map
+                .peers
+                .iter()
+                .find(|p| p.device.id == exit_id)
+                .and_then(|p| policy::public_key(&p.device.public_key).ok())
+                .is_some_and(|key| {
+                    self.managed_path(&key)
+                        .is_ok_and(portal::PeerPath::is_connected)
+                });
+            self.vpn.refresh_client_path(lease_active, connected);
         }
         Ok(())
+    }
+
+    pub(crate) fn exit_advertisement(&self) -> PublishExit {
+        let lease_active = self
+            .managed
+            .as_ref()
+            .is_some_and(|state| state.deadline > Instant::now());
+        self.vpn
+            .exit_advertisement(lease_active, self.shutdown_requested)
+    }
+
+    pub(crate) fn vpn_connect(&mut self, device_id: String) -> Result<String, String> {
+        let (map, local, deadline, map_file) = {
+            let state = self
+                .managed
+                .as_ref()
+                .ok_or("VPN client requires managed mode")?;
+            let map_file = self
+                .last_map_file
+                .clone()
+                .ok_or("network map cache unavailable")?;
+            (
+                state.map.clone(),
+                state.local.clone(),
+                state.deadline,
+                map_file,
+            )
+        };
+        let message = self.vpn.connect_client(device_id, map.device.ipv4)?;
+        self.apply_managed_map(map, local, deadline, &map_file)?;
+        Ok(message)
+    }
+
+    pub(crate) fn vpn_disconnect(&mut self) -> Result<String, String> {
+        let Some(stack) = self.vpn.begin_disconnect_client() else {
+            return Ok("VPN is already disconnected".into());
+        };
+        // Strictly reverse order: remove WireGuard 0.0.0.0/0 and transit rules first.
+        if let (Some(state), Some(map_file)) = (self.managed.as_ref(), self.last_map_file.clone()) {
+            let map = state.map.clone();
+            let local = state.local.clone();
+            let deadline = state.deadline;
+            let _ = self.apply_managed_map(map, local, deadline, &map_file);
+        }
+        // Then tear down DNS -> Policy routing -> Kill-switch.
+        self.vpn.finish_disconnect_client(stack)
+    }
+
+    pub(crate) fn vpn_set_exit(
+        &mut self,
+        enabled: bool,
+        uplink: Option<String>,
+    ) -> Result<String, String> {
+        let (map, local, deadline, map_file) = {
+            let state = self
+                .managed
+                .as_ref()
+                .ok_or("exit node mode requires managed mode")?;
+            let map_file = self
+                .last_map_file
+                .clone()
+                .ok_or("network map cache unavailable")?;
+            (
+                state.map.clone(),
+                state.local.clone(),
+                state.deadline,
+                map_file,
+            )
+        };
+        let message = self.vpn.set_exit(enabled, uplink)?;
+        self.apply_managed_map(map, local, deadline, &map_file)?;
+        Ok(message)
     }
 
     fn discard_peer_queues(&self) -> Result<(), String> {
@@ -436,7 +551,7 @@ impl Runtime {
             let key = policy::public_key(&peer.device.public_key).map_err(|_| NoPath)?;
             if !self
                 .managed_path(&key)
-                .is_ok_and(|path| matches!(path.state, "direct" | "relayed"))
+                .is_ok_and(portal::PeerPath::is_connected)
             {
                 return Err(NoPath);
             }
@@ -491,10 +606,13 @@ impl Runtime {
             .and_then(|device| device.peer_path(key).ok());
         let state = match (&self.managed, path) {
             (Some(network), _) if network.deadline <= Instant::now() => "offline",
-            (_, Some(path)) => path.state,
+            (_, Some(path)) => path.as_str(),
             _ => "offline",
         };
-        (state, path.and_then(|path| path.endpoint).or(peer.endpoint))
+        (
+            state,
+            path.and_then(portal::PeerPath::endpoint).or(peer.endpoint),
+        )
     }
 
     pub(crate) fn snapshot(&self) -> Result<crate::snapshot::Snapshot, String> {
@@ -565,6 +683,9 @@ impl Runtime {
                         .and_then(|peer| self.managed.as_ref()?.active_services(peer))
                         .cloned()
                         .unwrap_or_default(),
+                    exit: remote
+                        .and_then(|peer| self.managed.as_ref()?.active_exit(peer))
+                        .cloned(),
                     traffic: device.peer_stats(key).ok().map(|stats| snapshot::Traffic {
                         tx_packets: stats.tx_packets,
                         tx_bytes: stats.tx_bytes,
@@ -625,6 +746,7 @@ impl Runtime {
                 .services
                 .get::<FileServiceSupervisor>()
                 .map(FileServiceSupervisor::snapshot),
+            vpn: self.managed.as_ref().map(|_| self.vpn.snapshot()),
         })
     }
 
@@ -653,7 +775,7 @@ impl Runtime {
             })
             .map(|state| state.map_received_at)
             .unwrap_or_else(Instant::now);
-        let compiled = match policy::compile_with_service_ports(
+        let mut compiled = match policy::compile_with_service_ports(
             &map,
             &local,
             key,
@@ -670,6 +792,22 @@ impl Runtime {
                 return Err(e);
             }
         };
+        let device_ref = self.device.as_ref();
+        let transit = self.vpn.reconcile(
+            &map,
+            &local,
+            &compiled.peer_keys,
+            deadline,
+            map_received_at,
+            |peer_key| {
+                device_ref
+                    .and_then(|d| d.peer_path(peer_key).ok())
+                    .is_some_and(portal::PeerPath::is_connected)
+            },
+        );
+        compiled.rules.transit = transit.transit;
+        compiled.rules.blocked_transit_cidrs = transit.blocked_cidrs;
+        let default_route_peer = transit.default_route_peer;
         let access = self
             .access_control
             .clone()
@@ -707,15 +845,22 @@ impl Runtime {
                 }
             }
             for (peer, key) in map.peers.iter().zip(compiled.peer_keys) {
+                let mut allowed_ips = vec![
+                    AllowedIp::new(peer.device.ipv4.into(), 32).map_err(|e| e.to_string())?,
+                    AllowedIp::new(peer.device.ipv6.into(), 128).map_err(|e| e.to_string())?,
+                ];
+                if default_route_peer == Some(key) {
+                    allowed_ips.push(
+                        AllowedIp::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0)
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
                 self.upsert_peer(
                     key,
                     None,
                     None,
                     Some(Duration::from_secs(25)),
-                    vec![
-                        AllowedIp::new(peer.device.ipv4.into(), 32).map_err(|e| e.to_string())?,
-                        AllowedIp::new(peer.device.ipv6.into(), 128).map_err(|e| e.to_string())?,
-                    ],
+                    allowed_ips,
                 )?;
                 let candidates = peer
                     .device
@@ -743,6 +888,7 @@ impl Runtime {
             self.shutdown_requested = true;
         }
         result?;
+        self.last_map_file = Some(cache_file.to_path_buf());
         self.managed = Some(ManagedState {
             map,
             map_received_at,
@@ -1030,6 +1176,11 @@ impl Runtime {
             ManagementRequest::Connect { .. } => {
                 Err("P2P requests require the asynchronous agent handler".into())
             }
+            ManagementRequest::VpnConnect { device_id } => self.vpn_connect(device_id),
+            ManagementRequest::VpnDisconnect => self.vpn_disconnect(),
+            ManagementRequest::VpnSetExit { enabled, uplink } => {
+                self.vpn_set_exit(enabled, uplink)
+            }
         }
     }
 
@@ -1149,9 +1300,13 @@ impl Runtime {
         if !self.auto_routes {
             return HashSet::new();
         }
+        let managed = self.managed.is_some() || self.access_control.is_some();
         peers
             .values()
             .flat_map(|peer| peer.allowed_ips.iter().copied())
+            // In managed VPN mode, default routes (0.0.0.0/0, ::/0) are managed via
+            // policy routing (table 51820), not main-table ensure_host_route.
+            .filter(|route| !managed || route.prefix_len() > 0)
             .collect()
     }
 
@@ -1222,6 +1377,7 @@ impl Runtime {
 
     // Release runtime-owned routes, restore interface state, and stop the WireGuard Device.
     fn cleanup(&mut self) -> Result<(), String> {
+        self.vpn.cleanup_on_shutdown();
         let desired = HashSet::new();
         let mut errors = Vec::new();
         errors.extend(self.remove_stale_routes(&desired));

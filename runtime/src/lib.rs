@@ -20,6 +20,8 @@ mod terminal;
 #[cfg(all(test, target_os = "linux"))]
 mod test_support;
 #[cfg(target_os = "linux")]
+mod vpn;
+#[cfg(target_os = "linux")]
 mod web_account;
 
 pub use config::{
@@ -85,3 +87,23 @@ pub fn validate_interface_name(name: &str) -> Result<(), String> {
 pub fn validate_interface_name(_name: &str) -> Result<(), String> {
     Err("portal runtime currently supports Linux only".into())
 }
+
+#[cfg(target_os = "linux")]
+/// Emergency reset of Portal-owned VPN host networking state (nftables, ip rules/routes, DNS).
+pub fn reset_vpn_state(state_path: Option<&std::path::Path>) -> Result<String, String> {
+    platform::linux::vpn_client::reset_vpn_state(state_path)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn reset_vpn_state(_state_path: Option<&std::path::Path>) -> Result<String, String> {
+    Err("portal runtime currently supports Linux only".into())
+}
+
+#[cfg(target_os = "linux")]
+/// Best-effort open the web panel URL in the desktop browser when running interactively.
+pub fn open_browser(url: &str) {
+    platform::linux::open_browser(url);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_browser(_url: &str) {}

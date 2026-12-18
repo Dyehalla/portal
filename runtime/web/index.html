@@ -115,6 +115,7 @@
           <a href="#map" data-page="map" class="nav-link" hidden><svg class="icon"><use href="#i-lock" /></svg>Карта разрешений</a>
           <a href="#terminal" data-page="terminal" class="nav-link" hidden><svg class="icon"><use href="#i-laptop" /></svg>Терминал</a>
           <a href="#files" data-page="files" class="nav-link" hidden><svg class="icon"><use href="#i-server" /></svg>Файлы</a>
+          <a href="#vpn" data-page="vpn" class="nav-link" hidden><svg class="icon"><use href="#i-lock" /></svg>VPN</a>
           <a href="#diagnostics" data-page="diagnostics" class="nav-link" hidden><svg class="icon"><use href="#i-pulse" /></svg>Диагностика</a>
         </nav>
         <div class="sidebar-bottom">
@@ -233,7 +234,6 @@
             <div class="diagnostic-card terminal-card">
               <form id="terminal-form" class="terminal-toolbar">
                 <label>Устройство<select id="terminal-device" required><option value="">Выберите устройство</option></select></label>
-                <label>Имя на удалённом устройстве<input id="terminal-user" value="portal" maxlength="32" autocomplete="off" spellcheck="false" /></label>
                 <button class="button primary" id="terminal-open" type="submit" disabled>Открыть сессию</button>
                 <button class="button secondary" id="terminal-close" type="button" disabled>Закрыть</button>
               </form>
@@ -252,6 +252,30 @@
               <nav id="files-breadcrumbs" class="scope-note" aria-label="Путь каталога"></nav>
               <div class="setup-tabs"><label class="button secondary" for="files-upload">Загрузить файл<input id="files-upload" type="file" hidden disabled /></label><button id="files-mkdir" class="button secondary" type="button" disabled>Новый каталог</button></div>
               <div id="files-list" class="device-list" role="table" aria-label="Файлы и каталоги"></div>
+            </div>
+          </section>
+          <section id="vpn" class="page" aria-labelledby="vpn-title" hidden>
+            <div class="page-heading">
+              <div><h1 id="vpn-title">VPN</h1><p class="subtitle">Направляйте весь интернет-трафик через выбранное устройство или разрешите выход через это устройство в один клик.</p></div>
+            </div>
+            <div class="diagnostic-card">
+              <h2>Подключиться к VPN</h2>
+              <form id="vpn-form" class="terminal-toolbar">
+                <label>Выходной узел<select id="vpn-device"><option value="">Выберите устройство</option></select></label>
+                <button class="button primary" id="vpn-page-connect" type="submit" disabled>Подключить VPN</button>
+                <button class="button secondary" id="vpn-page-disconnect" type="button" hidden>Отключить VPN</button>
+              </form>
+              <p id="vpn-page-status" class="scope-note" role="status">Отключён</p>
+              <p id="vpn-page-error" class="form-error" role="alert" hidden></p>
+            </div>
+            <div class="diagnostic-card">
+              <h2>Это устройство как выходной узел</h2>
+              <p class="scope-note">Позволяет другим устройствам с разрешением «VPN-туннель» выходить в интернет через это устройство. Внешний интерфейс и маршрутизация настраиваются автоматически.</p>
+              <div class="setup-tabs">
+                <button class="button secondary" id="vpn-exit-toggle" type="button">Включить выходной узел</button>
+              </div>
+              <p id="vpn-exit-status" class="scope-note" role="status">Не активен</p>
+              <p id="vpn-exit-error" class="form-error" role="alert" hidden></p>
             </div>
           </section>
           <section
@@ -342,6 +366,12 @@
               ><span>Подключиться</span
               ><svg class="icon button-arrow"><use href="#i-arrow" /></svg>
             </button>
+            <div id="vpn-peer-controls" class="setup-tabs" hidden>
+              <span id="vpn-peer-status" class="status-pill" role="status"></span>
+              <button class="button primary" id="vpn-connect" type="button" hidden>Подключить VPN</button>
+              <button class="button secondary" id="vpn-disconnect" type="button" hidden>Отключить</button>
+            </div>
+            <p id="vpn-peer-error" class="form-error" role="alert" hidden></p>
             <button id="grant-access" class="text-link plain-button" type="button" hidden>Открыть разрешения этого устройства</button>
             <p class="connection-footnote">
               <svg class="icon"><use href="#i-lock" /></svg>Туннель

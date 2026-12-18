@@ -10,6 +10,15 @@ pub enum ManagementRequest {
     Connect {
         peer_device_id: String,
     },
+    VpnConnect {
+        device_id: String,
+    },
+    VpnDisconnect,
+    VpnSetExit {
+        enabled: bool,
+        #[serde(default)]
+        uplink: Option<String>,
+    },
     PeerUpsert {
         public_key: String,
         #[serde(default)]

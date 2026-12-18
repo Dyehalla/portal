@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 use axum::{
     Json, Router,
@@ -67,12 +67,20 @@ async fn proxy_files_root(
     // Корень опубликованного каталога: axum 0.7 не сопоставляет *path
     // с пустым остатком пути, поэтому фронтенд (/api/v1/files/<id>/)
     // раньше получал 404 при открытии File Explorer.
-    proxy_files(state, Path((device_id, String::new())), request).await
+    proxy_files_inner(state, device_id, request).await
 }
 
 async fn proxy_files(
+    state: State<ApiState>,
+    Path((device_id, _path)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    proxy_files_inner(state, device_id, request).await
+}
+
+async fn proxy_files_inner(
     State(state): State<ApiState>,
-    Path((device_id, path)): Path<(String, String)>,
+    device_id: String,
     request: Request,
 ) -> Response {
     let Some(agent) = state.active_agent().await else {
@@ -87,57 +95,119 @@ async fn proxy_files(
             "некорректный идентификатор устройства",
         );
     }
-    let target = match state
+    let (mut target, reconnected) = match state
         .connect_service(&agent, &device_id, FILE_SERVICE)
         .await
     {
-        Ok(target) => target,
+        Ok(result) => result,
         Err((status, error)) => return api_plain(status, &error),
     };
-    let target_url = format!(
-        "http://{target}{}",
-        if path.starts_with('/') {
-            path
+    let forwarded_path = {
+        let raw_path = request.uri().path();
+        let prefix = format!("/api/v1/files/{device_id}");
+        let suffix = raw_path
+            .strip_prefix(&prefix)
+            .filter(|s| s.is_empty() || s.starts_with('/'))
+            .unwrap_or("/");
+        if suffix.is_empty() {
+            "/".to_owned()
         } else {
-            format!("/{path}")
+            suffix.to_owned()
         }
-    );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(900))
-        .build();
-    let client = match client {
-        Ok(client) => client,
-        Err(_) => return api_plain(StatusCode::BAD_GATEWAY, "file proxy is unavailable"),
     };
-    let mut outbound = client.request(request.method().clone(), target_url);
-    for (name, value) in request.headers() {
-        if *name != header::HOST
-            && *name != header::AUTHORIZATION
-            && *name != header::CONTENT_LENGTH
-        {
+    let method = request.method().clone();
+    let forwarded_headers: Vec<_> = request
+        .headers()
+        .iter()
+        .filter(|(name, _)| {
+            **name != header::HOST
+                && **name != header::AUTHORIZATION
+                && **name != header::CONTENT_LENGTH
+                && **name != header::TRANSFER_ENCODING
+                && **name != header::CONNECTION
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let has_body = method == axum::http::Method::PUT;
+    let can_retry = matches!(
+        method.as_str(),
+        "OPTIONS" | "PROPFIND" | "GET" | "HEAD"
+    );
+    let build_outbound = |target: std::net::SocketAddr| {
+        let target_url = format!("http://{target}{forwarded_path}");
+        let mut outbound = state.file_proxy.request(method.clone(), target_url);
+        for (name, value) in &forwarded_headers {
             outbound = outbound.header(name, value);
         }
-    }
-    let body = request.into_body().into_data_stream();
-    let response = match outbound.body(reqwest::Body::wrap_stream(body)).send().await {
-        Ok(response) => response,
-        Err(error) => {
-            return api_plain(
-                StatusCode::BAD_GATEWAY,
-                &format!("file service unavailable: {error}"),
-            );
+        outbound
+    };
+    let response = if has_body {
+        let body = request.into_body().into_data_stream();
+        match build_outbound(target)
+            .body(reqwest::Body::wrap_stream(body))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return api_plain(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("file service unavailable: {error}"),
+                );
+            }
+        }
+    } else {
+        match build_outbound(target).send().await {
+            Ok(response) => response,
+            Err(first_error) if can_retry => {
+                if !reconnected {
+                    if agent.connect(device_id.clone()).await.is_ok()
+                        && let Ok(fresh_target) =
+                            state.service_target(&device_id, FILE_SERVICE, true)
+                    {
+                        target = fresh_target;
+                    }
+                }
+                match build_outbound(target).send().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        return api_plain(
+                            StatusCode::BAD_GATEWAY,
+                            &format!("file service unavailable: {error} (initial: {first_error})"),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                return api_plain(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("file service unavailable: {error}"),
+                );
+            }
         }
     };
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
     for (name, value) in response.headers() {
-        if *name != header::CONNECTION && *name != header::TRANSFER_ENCODING {
+        let allowed = matches!(
+            *name,
+            header::CONTENT_LENGTH
+                | header::CONTENT_RANGE
+                | header::ACCEPT_RANGES
+                | header::ALLOW
+                | header::ETAG
+                | header::LAST_MODIFIED
+        ) || name.as_str().eq_ignore_ascii_case("dav")
+            || (*name == header::CONTENT_TYPE && method.as_str() == "PROPFIND");
+        if allowed {
             builder = builder.header(name, value);
         }
+    }
+    if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+        builder = builder
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_DISPOSITION, "attachment");
     }
     builder
         .body(axum::body::Body::from_stream(response.bytes_stream()))

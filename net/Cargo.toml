@@ -7,7 +7,20 @@ description = "Portal network models, HTTPS client and policy compilation"
 
 [features]
 default = []
-agent = ["dep:portal", "dep:reqwest", "dep:rustls"]
+agent = [
+    "dep:portal",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:rustls-native-certs",
+    "dep:rustls-pki-types",
+    "dep:libc",
+]
 
 [dependencies]
 relay-protocol = { path = "../relay-protocol" }
@@ -18,3 +31,12 @@ x25519-dalek = "2"
 zeroize = "1.8"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+tokio = { version = "1", features = ["net", "time", "rt"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+rustls-pki-types = { version = "1", features = ["std"], optional = true }
+libc = { version = "0.2", optional = true }

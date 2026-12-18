@@ -36,12 +36,18 @@ impl TerminalConfig {
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
+        let bad_path = |path: &Path| {
+            path.to_str()
+                .is_none_or(|s| s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()))
+        };
         if self.listen_port == 0
             || self.max_sessions == 0
             || self.max_sessions > 256
             || self.idle_timeout_seconds == 0
             || self.user.trim().is_empty()
             || self.user.chars().any(char::is_control)
+            || bad_path(&self.authorized_keys_file)
+            || bad_path(&self.host_key_dir)
         {
             return Err("invalid terminal configuration".into());
         }

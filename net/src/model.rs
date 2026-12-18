@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const PROTOCOL_VERSION: u32 = 3;
 
@@ -22,6 +22,8 @@ pub struct Device {
     pub ipv6: Ipv6Addr,
     pub endpoints: Vec<SocketAddr>,
     pub created_at: u64,
+    #[serde(default)]
+    pub online: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,7 +79,8 @@ pub type Permissions = BTreeMap<String, PeerPermissions>;
 
 pub const TERMINAL_SERVICE: &str = "terminal";
 pub const FILE_SERVICE: &str = "files";
-pub const SERVICE_TTL_SECONDS: u64 = 45;
+pub const EXIT_SERVICE: &str = "exit";
+pub const SERVICE_TTL_SECONDS: u64 = 90;
 
 pub type ServicePorts = BTreeMap<String, u16>;
 
@@ -106,6 +109,30 @@ impl PeerPermissions {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServiceAdvertisement {
     pub ports: ServicePorts,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishExit {
+    pub ipv4: bool,
+    pub ipv6: bool,
+    #[serde(default)]
+    pub dns: Vec<IpAddr>,
+}
+
+impl PublishExit {
+    pub fn is_enabled(&self) -> bool {
+        self.ipv4 || self.ipv6
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitAdvertisement {
+    pub ipv4: bool,
+    pub ipv6: bool,
+    #[serde(default)]
+    pub dns: Vec<IpAddr>,
     pub expires_at: u64,
 }
 
@@ -138,6 +165,8 @@ pub struct Peer {
     pub online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<ServiceAdvertisement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<ExitAdvertisement>,
     pub policy_revision: u64,
     /// Peer -> this device; destination ports belong to this device.
     pub incoming: PeerPermissions,
@@ -184,6 +213,8 @@ pub struct NetworkMap {
     pub user: User,
     pub device: Device,
     pub policy: DevicePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_policy: Option<DesiredPolicy>,
     pub peers: Vec<Peer>,
 }
 

@@ -29,6 +29,7 @@ pub(crate) struct ApiState {
     pub(crate) runtime: Arc<Mutex<Runtime>>,
     token: Arc<Zeroizing<String>>,
     pub(crate) terminal: Arc<crate::terminal::api::Sessions>,
+    pub(crate) file_proxy: reqwest::Client,
 }
 
 /// Serve the local HTTP API and remove its token file when it stops.
@@ -77,11 +78,23 @@ impl LocalApi {
             .as_ref()
             .map(|state| state.map.user.id.clone());
         let token = crate::platform::linux::api_token::create(&token_file)?;
+        portal_net::client::ensure_crypto_provider();
+        let file_proxy = reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only([])
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(900))
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|error| format!("could not initialize file proxy client: {error}"))?;
         let state = ApiState {
             account: Arc::new(tokio::sync::Mutex::new(account)),
             runtime,
             token: Arc::new(Zeroizing::new(token)),
             terminal: Arc::default(),
+            file_proxy,
         };
         let (shutdown, shutdown_receiver) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -89,10 +102,12 @@ impl LocalApi {
                 .map_err(|error| format!("could not start local API listener: {error}"))?;
             // Redirected service stdout may be collected by a shared journal.
             if std::io::stdout().is_terminal() {
-                println!(
-                    "web panel: http://{address}/#token={}",
-                    state.token.as_str()
-                );
+                let url = format!("http://{address}/#token={}", state.token.as_str());
+                println!("web panel: {url}");
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    crate::open_browser(&url);
+                });
             } else {
                 println!("web panel: http://{address}/");
             }
@@ -120,10 +135,24 @@ impl LocalApi {
                     post(handle_command).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
                 )
                 .route("/api/v1/snapshot", get(handle_snapshot))
-                .route("/api/v1/account", get(account_view).post(account_login))
-                .route("/api/v1/account/activate", post(account_activate))
-                .route("/api/v1/account/token", post(account_token))
-                .route("/api/v1/account/device", post(account_device))
+                .route(
+                    "/api/v1/account",
+                    get(account_view)
+                        .post(account_login)
+                        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+                )
+                .route(
+                    "/api/v1/account/activate",
+                    post(account_activate).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+                )
+                .route(
+                    "/api/v1/account/token",
+                    post(account_token).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+                )
+                .route(
+                    "/api/v1/account/device",
+                    post(account_device).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+                )
                 .merge(crate::services::protected_routes())
                 .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
             let app = Router::new()
@@ -219,17 +248,21 @@ impl ApiState {
 
     pub(crate) async fn connect_service(
         &self,
-        agent: &crate::managed::Agent,
+        agent: &Arc<crate::managed::Agent>,
         device_id: &str,
         id: &str,
-    ) -> Result<SocketAddr, (StatusCode, String)> {
-        self.service_target(device_id, id, false)
-            .map_err(|(code, message)| (code, message.to_owned()))?;
+    ) -> Result<(SocketAddr, bool), (StatusCode, String)> {
+        match self.service_target(device_id, id, true) {
+            Ok(target) => return Ok((target, false)),
+            Err((StatusCode::BAD_GATEWAY, _)) => {}
+            Err((code, message)) => return Err((code, message.to_owned())),
+        }
         agent
             .connect(device_id.to_owned())
             .await
             .map_err(|error| (StatusCode::BAD_GATEWAY, error))?;
         self.service_target(device_id, id, true)
+            .map(|target| (target, true))
             .map_err(|(code, message)| (code, message.to_owned()))
     }
 }
@@ -274,6 +307,61 @@ async fn handle_command(
             .await
             .map(|message| Json(CommandResponse { message }))
             .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e));
+    }
+    if let ManagementRequest::VpnConnect { device_id } = request {
+        let message = {
+            let mut runtime = state.runtime.lock().map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "runtime state is unavailable",
+                )
+            })?;
+            runtime
+                .vpn_connect(device_id.clone())
+                .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?
+        };
+        if let Some(agent) = state.active_agent().await {
+            agent.notify_changes();
+            let target = device_id;
+            tokio::spawn(async move {
+                let _ = agent.connect(target).await;
+            });
+        }
+        return Ok(Json(CommandResponse { message }));
+    }
+    if let ManagementRequest::VpnDisconnect = request {
+        let message = {
+            let mut runtime = state.runtime.lock().map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "runtime state is unavailable",
+                )
+            })?;
+            runtime
+                .vpn_disconnect()
+                .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?
+        };
+        if let Some(agent) = state.active_agent().await {
+            agent.notify_changes();
+        }
+        return Ok(Json(CommandResponse { message }));
+    }
+    if let ManagementRequest::VpnSetExit { enabled, uplink } = request {
+        let message = {
+            let mut runtime = state.runtime.lock().map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "runtime state is unavailable",
+                )
+            })?;
+            runtime
+                .vpn_set_exit(enabled, uplink)
+                .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?
+        };
+        if let Some(agent) = state.active_agent().await {
+            agent.notify_changes();
+        }
+        return Ok(Json(CommandResponse { message }));
     }
     let mut runtime = state.runtime.lock().map_err(|_| {
         api_error(

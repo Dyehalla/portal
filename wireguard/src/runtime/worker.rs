@@ -49,6 +49,7 @@ pub(crate) fn run(context: WorkerContext) -> io::Result<()> {
     let mut packet_buffer = vec![0u8; MAX_DATAGRAM_SIZE];
     let mut scratch = vec![0u8; MAX_DATAGRAM_SIZE];
     let mut last_timer_tick = Instant::now();
+    let mut last_rate_limit_reset = Instant::now();
 
     while !stopping.load(Ordering::Acquire) {
         let timeout = (worker_id == 0).then_some(TIMER_POLL_INTERVAL);
@@ -92,10 +93,13 @@ pub(crate) fn run(context: WorkerContext) -> io::Result<()> {
         }
 
         if worker_id == 0 && last_timer_tick.elapsed() >= TIMER_POLL_INTERVAL {
+            if last_rate_limit_reset.elapsed() >= std::time::Duration::from_secs(1) {
+                rate_limiter.reset_count();
+                last_rate_limit_reset = Instant::now();
+            }
             run_timers(
                 &io,
                 &state,
-                &rate_limiter,
                 &stats,
                 &mut scratch,
                 access_control.as_deref(),
@@ -122,7 +126,7 @@ fn process_packet(
     scratch: &mut [u8],
     access_control: Option<&crate::AccessControl>,
 ) {
-    let mut access = access_control.map(crate::AccessControl::lock);
+    let access = access_control.map(crate::AccessControl::lock);
     let packet = &packet_buffer[..event.len];
     match event.source {
         PacketSource::Udp(source) => {
@@ -137,14 +141,14 @@ fn process_packet(
                 source,
                 packet,
                 scratch,
-                access.as_mut(),
+                access.as_ref(),
             ) {
                 stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
             }
         }
         PacketSource::Tun => {
             stats.received_tun_packets.fetch_add(1, Ordering::Relaxed);
-            if !handle_tun(io, state, packet, scratch, access.as_mut()) {
+            if !handle_tun(io, state, packet, scratch, access.as_ref()) {
                 stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -170,11 +174,10 @@ impl Transport {
         if !relay.configured() {
             return runtime.endpoint.map(Self::Direct);
         }
-        let path = runtime.path.selected(now, true, relay.ready(now));
-        match path.state {
-            "direct" => path.endpoint.map(Self::Direct),
-            "relayed" => Some(Self::Relay(peer.public_key)),
-            _ => None,
+        match runtime.path.selected(now, true, relay.ready(now)) {
+            crate::PeerPath::Direct(endpoint) => Some(Self::Direct(endpoint)),
+            crate::PeerPath::Relayed(_) => Some(Self::Relay(peer.public_key)),
+            crate::PeerPath::Probing | crate::PeerPath::Offline => None,
         }
     }
 }
@@ -191,7 +194,7 @@ fn handle_udp(
     source: SocketAddr,
     datagram: &[u8],
     scratch: &mut [u8],
-    mut access: Option<&mut AccessGuard<'_>>,
+    access: Option<&AccessGuard<'_>>,
 ) -> bool {
     if lock(&io.discovery).receive(source, datagram) {
         return true;
@@ -269,8 +272,9 @@ fn handle_udp(
                     let relay = lock(&io.relay);
                     if packet_kind == PacketKind::Initiation
                         && let TunnResult::WriteToNetwork(response) = &result
+                        && let Some(bytes) = response.get(4..8).and_then(|b| b.try_into().ok())
                     {
-                        let index = u32::from_le_bytes(response[4..8].try_into().unwrap());
+                        let index = u32::from_le_bytes(bytes);
                         runtime.path.direct_response(source, index, now);
                     }
                     if confirming
@@ -314,7 +318,7 @@ fn handle_udp(
                 &peer,
                 packet,
                 IpAddr::V4(source_ip),
-                access.as_deref_mut(),
+                access,
             ) {
                 io_success = false;
             }
@@ -327,7 +331,7 @@ fn handle_udp(
                 &peer,
                 packet,
                 IpAddr::V6(source_ip),
-                access.as_deref_mut(),
+                access,
             ) {
                 io_success = false;
             }
@@ -362,7 +366,7 @@ fn handle_udp(
                         &peer,
                         packet,
                         IpAddr::V4(source_ip),
-                        access.as_deref_mut(),
+                        access,
                     ) {
                         io_success = false;
                     }
@@ -375,7 +379,7 @@ fn handle_udp(
                         &peer,
                         packet,
                         IpAddr::V6(source_ip),
-                        access.as_deref_mut(),
+                        access,
                     ) {
                         io_success = false;
                     }
@@ -395,7 +399,7 @@ fn write_inner_packet(
     peer: &Arc<Peer>,
     packet: &[u8],
     source_ip: IpAddr,
-    access: Option<&mut AccessGuard<'_>>,
+    access: Option<&AccessGuard<'_>>,
 ) -> bool {
     if !allowed_source(state, peer, source_ip)
         || access.is_some_and(|a| !a.packet_allowed(peer.public_key, true, packet))
@@ -437,7 +441,7 @@ fn handle_tun(
     state: &Arc<RwLock<DeviceState>>,
     packet: &[u8],
     scratch: &mut [u8],
-    access: Option<&mut AccessGuard<'_>>,
+    access: Option<&AccessGuard<'_>>,
 ) -> bool {
     let Some(destination) = Tunn::dst_address(packet) else {
         return false;
@@ -496,16 +500,13 @@ fn is_handshake_initiation(datagram: &[u8]) -> bool {
 fn run_timers(
     io: &Arc<PacketIo>,
     state: &Arc<RwLock<DeviceState>>,
-    rate_limiter: &RateLimiter,
     stats: &DeviceCounters,
     scratch: &mut [u8],
     access_control: Option<&crate::AccessControl>,
 ) {
-    rate_limiter.reset_count();
-    let now = Instant::now();
     {
         let mut relay = lock(&io.relay);
-        relay.tick(io, now);
+        relay.tick(io, Instant::now());
     }
     let peers = read_lock(state).peers.values().cloned().collect::<Vec<_>>();
     for peer in peers {
@@ -517,6 +518,7 @@ fn run_timers(
             continue;
         }
         let mut runtime = lock(&peer.runtime);
+        let now = Instant::now();
         let (relay_mode, registration) = {
             let relay = lock(&io.relay);
             (relay.configured(), relay.ready(now))

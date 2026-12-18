@@ -4,6 +4,11 @@
 /coordinator-tls/
 /runtime-state/
 /runtime.json
+/portal-state/
+/portal.json
+*.token
+*.token.lock
+*.profile.json
 
 /coordinator-config/
 

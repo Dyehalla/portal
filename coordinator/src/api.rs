@@ -189,6 +189,7 @@ impl Coordinator {
             .route("/api/v1/device", get(own_device))
             .route("/api/v1/device/endpoints", put(update_endpoints))
             .route("/api/v1/device/services", put(publish_services))
+            .route("/api/v1/device/exit", put(publish_exit))
             .route("/api/v1/device/policy", put(publish_policy))
             .route("/api/v1/network-map", get(network_map))
             .route(
@@ -381,8 +382,11 @@ async fn devices(
     State(state): State<ApiState>,
     Auth(credential): Auth,
 ) -> Result<Json<Vec<Device>>> {
+    let lease_seconds = state.lease_seconds;
     Ok(Json(
-        state.call(move |store| store.devices(credential)).await?,
+        state
+            .call(move |store| store.devices(credential, lease_seconds))
+            .await?,
     ))
 }
 
@@ -518,6 +522,17 @@ async fn publish_services(
     Ok(Json(()))
 }
 
+async fn publish_exit(
+    State(state): State<ApiState>,
+    Auth(credential): Auth,
+    Json(exit): Json<PublishExit>,
+) -> Result<Json<()>> {
+    state
+        .call(move |store| store.publish_exit(credential, exit))
+        .await?;
+    Ok(Json(()))
+}
+
 async fn network_map(
     State(state): State<ApiState>,
     Auth(credential): Auth,
@@ -644,6 +659,9 @@ async fn respond_connection(
     Path(id): Path<String>,
     Json(response): Json<RespondConnection>,
 ) -> Result<Response> {
+    let _ = state
+        .call(move |store| store.own_device(credential))
+        .await?;
     let pending = state.signaling.get(&id)?;
     let target_id = pending.target_id.clone();
     let context = state

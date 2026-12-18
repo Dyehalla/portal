@@ -1,6 +1,6 @@
 use crate::{
     error::{Error, Result},
-    models::{Permissions, RelayService, ServicePorts},
+    models::{EXIT_SERVICE, Permissions, RelayService, ServicePorts},
 };
 use rand::{RngCore, rngs::OsRng};
 use relay_protocol::{
@@ -114,6 +114,7 @@ impl Drop for Server {
         state.sessions.clear();
         state.devices.clear();
         state.services.clear();
+        state.exits.clear();
         state.sources.clear();
         state.active.clear();
     }
@@ -154,6 +155,7 @@ struct Lease {
     token_hash: Key,
     deadline: Instant,
     rate: Budget,
+    downlink_rate: Budget,
     pending: Option<SessionId>,
     retired: Option<SessionId>,
     issue_after: Instant,
@@ -213,6 +215,7 @@ pub(crate) struct State {
     running: bool,
     pub policy: Option<Policy>,
     services: HashMap<String, (Instant, ServicePorts)>,
+    exits: HashMap<String, Instant>,
     devices: HashMap<Key, Lease>,
     sessions: HashMap<SessionId, Registration>,
     active: HashMap<Key, SessionId>,
@@ -227,6 +230,7 @@ impl Default for State {
             running: true,
             policy: None,
             services: HashMap::new(),
+            exits: HashMap::new(),
             devices: HashMap::new(),
             sessions: HashMap::new(),
             active: HashMap::new(),
@@ -279,6 +283,7 @@ impl State {
                     token_hash,
                     deadline,
                     rate: Budget::new(DEVICE_RATE, now),
+                    downlink_rate: Budget::new(DEVICE_RATE, now),
                     pending: None,
                     retired: None,
                     issue_after: now,
@@ -297,6 +302,17 @@ impl State {
             self.services.remove(&key);
         } else {
             self.services.insert(key, (expires, services));
+        }
+    }
+
+    pub fn advertise_exit(&mut self, key: String, enabled: bool, expires: Instant) {
+        if !self.running {
+            return;
+        }
+        if !enabled {
+            self.exits.remove(&key);
+        } else {
+            self.exits.insert(key, expires);
         }
     }
 
@@ -387,6 +403,7 @@ impl State {
         });
         self.active.retain(|_, id| self.sessions.contains_key(id));
         self.services.retain(|_, (expires, _)| *expires > now);
+        self.exits.retain(|_, expires| *expires > now);
         self.sources
             .retain(|_, budget| now.duration_since(budget.updated) < Duration::from_secs(3));
     }
@@ -409,8 +426,8 @@ impl State {
             self.counters.malformed += 1;
             return None;
         }
-        if !self.global.take(GLOBAL_RATE, bytes.len(), now)
-            || !self.allow_source(source.ip(), bytes.len(), now)
+        if !self.allow_source(source.ip(), bytes.len(), now)
+            || !self.global.take(GLOBAL_RATE, bytes.len(), now)
         {
             self.counters.rate_limited += 1;
             return None;
@@ -514,7 +531,7 @@ impl State {
                 if !self
                     .devices
                     .get_mut(&target)?
-                    .rate
+                    .downlink_rate
                     .take(DEVICE_RATE, bytes.len(), now)
                 {
                     self.counters.rate_limited += 1;
@@ -533,6 +550,13 @@ impl State {
     }
 
     fn allow_source(&mut self, ip: IpAddr, len: usize, now: Instant) -> bool {
+        let ip = match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+            },
+            other => other,
+        };
         let full = self.sources.len() >= MAX_SOURCES;
         match self.sources.entry(ip) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -577,6 +601,8 @@ impl State {
             || self.services.get(target).is_some_and(|(expiry, ports)| {
                 *expiry > now && ports.keys().any(|id| grant.allows_service(id))
             })
+            || (grant.allows_service(EXIT_SERVICE)
+                && self.exits.get(target).is_some_and(|expiry| *expiry > now))
     }
 }
 

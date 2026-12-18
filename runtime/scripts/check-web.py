@@ -94,6 +94,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.reply(400, {'message': 'Вход с UID 0 запрещён'})
             state['terminal_user'] = body['user']
             return self.reply(200, body)
+        if self.path == '/api/v1/terminal/session':
+            state['terminal_session'] = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            return self.reply(403, {'message': 'test terminal session rejected'})
         if self.path.startswith('/api/v1/account'):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if self.path == '/api/v1/account':
@@ -209,7 +212,7 @@ def run(browser, base):
     browser.wait("!document.getElementById('auth-error').hidden && !document.getElementById('sign-in').disabled", 'invalid token rejected')
     browser.call('WebDriver:Navigate', {'url': base + '/#token=' + TOKEN})
     browser.wait("!document.getElementById('app').hidden && location.hash === ''", 'token link login and fragment removal')
-    browser.wait("document.querySelectorAll('.nav-link:not([hidden])').length === 6 && document.getElementById('network-title').textContent === 'Сеть и аккаунт' && document.getElementById('network-subtitle').hidden", 'a previously connected network opens with all tabs')
+    browser.wait("document.querySelectorAll('.nav-link:not([hidden])').length === 7 && document.getElementById('network-title').textContent === 'Сеть и аккаунт' && document.getElementById('network-subtitle').hidden", 'a previously connected network opens with all tabs')
     browser.call('WebDriver:Navigate', {'url': base + '/?bookmark=1#files'})
     browser.wait("!document.getElementById('app').hidden && !document.getElementById('files').hidden && location.hash === '#files' && location.search === '?bookmark=1'", 'opening a bookmark restores the files tab for a connected network')
     browser.wait("document.getElementById('files-settings-open').hidden", 'folder settings are hidden when the local file service is disabled')
@@ -239,11 +242,14 @@ def run(browser, base):
     browser.js("document.getElementById('terminal-login-user').value='operator';document.getElementById('terminal-settings-form').requestSubmit()")
     browser.wait("!document.getElementById('terminal-settings-dialog').open && document.getElementById('toast').textContent === 'Пользователь терминала сохранён'", 'terminal settings confirm the save')
     browser.js("document.getElementById('terminal-settings-open').click()")
-    browser.wait("document.getElementById('terminal-settings-dialog').open && document.getElementById('terminal-login-user').value === 'operator' && document.getElementById('terminal-user').value === 'portal'", 'stored incoming login is separate from the remote login field')
+    browser.wait("document.getElementById('terminal-settings-dialog').open && document.getElementById('terminal-login-user').value === 'operator'", 'stored incoming login persists across reopening')
     browser.js("document.getElementById('terminal-settings-close').click()")
     browser.wait("document.querySelector('#terminal-device option[value=server]:enabled')", 'running terminal with permission is selectable')
     browser.js("const select=document.getElementById('terminal-device');select.value='server';select.dispatchEvent(new Event('change'))")
-    browser.wait("!document.getElementById('terminal-open').disabled", 'selecting the available service enables the terminal action')
+    browser.wait("!document.getElementById('terminal-open').disabled", 'selecting a permitted device enables the terminal action immediately')
+    browser.js("document.getElementById('terminal-form').requestSubmit()")
+    browser.wait("document.getElementById('terminal-status').textContent === 'test terminal session rejected'", 'terminal submits device_id without requiring a remote login')
+    assert state['terminal_session'] == {'device_id': 'server'}
     removed = state['data']['peers'][0]['services'].pop('terminal')
     state['data']['peers'][0]['outgoing_services'].append('files')
     browser.js("document.getElementById('refresh').click()")
@@ -354,7 +360,7 @@ def run_account(browser, base):
     browser.call('WebDriver:Navigate', {'url': base + '/#token=' + TOKEN})
     browser.wait("!document.getElementById('app').hidden && !document.getElementById('network').hidden", 'first launch opens network connection')
     network_only = "document.querySelectorAll('.nav-link:not([hidden])').length === 1 && document.querySelector('main > .page:not([hidden])').id === 'network'"
-    for page in ['devices', 'map', 'terminal', 'files', 'diagnostics']:
+    for page in ['devices', 'map', 'terminal', 'files', 'vpn', 'diagnostics']:
         browser.js(f"location.hash='{page}'")
         browser.wait(f"location.hash === '#network' && {network_only}", f'#{page} is unavailable before connecting')
     browser.call('WebDriver:Navigate', {'url': base + '/?bookmark=1#map'})
@@ -364,7 +370,7 @@ def run_account(browser, base):
     browser.js("document.getElementById('user-name').value='Анна';document.getElementById('network-form').requestSubmit()")
     browser.wait("!document.getElementById('add-device-form').hidden && document.getElementById('device-name').value === 'device-auto' && document.getElementById('device-public-key').readOnly", 'agent supplies editable device name and read-only public key')
     browser.js("document.getElementById('device-name').value='Мой ноутбук';document.getElementById('add-device-form').requestSubmit()")
-    browser.wait("!document.getElementById('network').hidden && document.getElementById('add-device-form').hidden && !document.getElementById('account-summary').hidden && document.getElementById('resume-network').hidden && document.querySelectorAll('.nav-link:not([hidden])').length === 6", 'after activating the network all tabs appear without reloading')
+    browser.wait("!document.getElementById('network').hidden && document.getElementById('add-device-form').hidden && !document.getElementById('account-summary').hidden && document.getElementById('resume-network').hidden && document.querySelectorAll('.nav-link:not([hidden])').length === 7", 'after activating the network all tabs appear without reloading')
     browser.wait("document.querySelector('#terminal-device option[value=server]:enabled') && document.querySelector('#terminal-device option[value=incoming]:disabled')", 'terminal device list only enables permitted targets')
     browser.open_page('devices')
     # Reproduce a new account with only its current registered device.

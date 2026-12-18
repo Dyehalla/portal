@@ -987,10 +987,9 @@ async fn pool_exhaustion_rolls_back_and_configuration_changes_are_rejected() {
     assert!(Coordinator::open(fixture.config.clone()).await.is_err());
     fixture.config.ipv4_network = "10.77.0.0/30".parse().unwrap();
     let coordinator = fixture.open().await;
-    assert_eq!(
-        map(&coordinator.test_router(), &a).await["device"],
-        a["device"]
-    );
+    let mut expected = a["device"].clone();
+    expected["online"] = json!(true);
+    assert_eq!(map(&coordinator.test_router(), &a).await["device"], expected);
 }
 
 #[tokio::test]
@@ -2679,4 +2678,111 @@ async fn relay_rate_limiting_preserves_https_and_stun() {
     assert!(health["relay"]["drops"]["rate_limited"].as_u64().unwrap() > 0);
     handle.shutdown();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn exit_advertisement_is_published_to_authorized_peers_and_cleared_on_disable() {
+    let fixture = Fixture::new();
+    let coordinator = fixture.open().await;
+    let app = coordinator.test_router();
+    let owner = user(&app, "exit-owner").await;
+    let client = device(&app, token(&owner), 141).await;
+    let exit_node = device(&app, token(&owner), 142).await;
+
+    // Grant ONLY `exit` service (no TCP ports, no files/terminal).
+    let grant = json!({
+        (client["device"]["public_key"].as_str().unwrap()): {
+            "tcp": [],
+            "services": ["exit"]
+        }
+    });
+    assert_eq!(publish(&app, &exit_node, 0, grant).await.0, StatusCode::OK);
+
+    // Initially no exit advertisement is present.
+    let initial = map(&app, &client).await;
+    assert_eq!(initial["peers"].as_array().unwrap().len(), 1);
+    assert!(initial["peers"][0]["exit"].is_null());
+    assert_eq!(initial["peers"][0]["outgoing"]["services"], json!(["exit"]));
+
+    // Reject invalid DNS (loopback).
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            "/api/v1/device/exit",
+            Some(token(&exit_node)),
+            json!({"ipv4": true, "ipv6": false, "dns": ["127.0.0.1"]})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Publish valid IPv4 exit readiness.
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            "/api/v1/device/exit",
+            Some(token(&exit_node)),
+            json!({"ipv4": true, "ipv6": false, "dns": ["1.1.1.1", "9.9.9.9"]})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let updated = map(&app, &client).await;
+    assert!(updated["revision"].as_u64().unwrap() > initial["revision"].as_u64().unwrap());
+    let adv = &updated["peers"][0]["exit"];
+    assert_eq!(adv["ipv4"], true);
+    assert_eq!(adv["ipv6"], false);
+    assert_eq!(adv["dns"], json!(["1.1.1.1", "9.9.9.9"]));
+    assert!(adv["expires_at"].as_u64().unwrap() > updated["generated_at"].as_u64().unwrap());
+
+    // Disable exit readiness and verify it disappears from the map.
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            "/api/v1/device/exit",
+            Some(token(&exit_node)),
+            json!({"ipv4": false, "ipv6": false, "dns": []})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let cleared = map(&app, &client).await;
+    assert!(cleared["peers"][0]["exit"].is_null());
+}
+
+#[tokio::test]
+async fn device_list_reports_coordinator_presence() {
+    let fixture = Fixture::new();
+    let coordinator = fixture.open().await;
+    let app = coordinator.test_router();
+    let owner = user(&app, "alice").await;
+    let first = device(&app, token(&owner), 91).await;
+    let second = device(&app, token(&owner), 92).await;
+
+    let (status, listed) = request(&app, "GET", "/api/v1/devices", Some(token(&owner)), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let items = listed.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item["online"] == false));
+
+    let _ = map(&app, &first).await;
+    let (status, listed) = request(&app, "GET", "/api/v1/devices", Some(token(&owner)), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let by_id = |target: &Value| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == target["device"]["id"])
+            .unwrap()
+    };
+    assert_eq!(by_id(&first)["online"], true);
+    assert_eq!(by_id(&second)["online"], false);
 }

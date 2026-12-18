@@ -14,7 +14,7 @@ const EVENT_UDP6: u64 = 2;
 const EVENT_TUN: u64 = 3;
 const EVENT_WAKE: u64 = 4;
 const IFNAMSIZ: usize = 16;
-const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const TUNSETIFF: libc::Ioctl = 0x4004_54ca as libc::Ioctl;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 
@@ -47,8 +47,21 @@ struct TunIfReq {
 
 impl PacketIo {
     /// Bind the requested family and optionally its wildcard counterpart, then open TUN.
-    pub(crate) fn open(listen: SocketAddr, tun_name: &str, dual_stack: bool) -> io::Result<Self> {
+    pub(crate) fn open(
+        listen: SocketAddr,
+        tun_name: &str,
+        dual_stack: bool,
+        fwmark: Option<u32>,
+    ) -> io::Result<Self> {
         let (udp_v4, udp_v6, listen_addr) = bind_udp_pair(listen, dual_stack)?;
+        if let Some(mark) = fwmark {
+            if let Some(socket) = udp_v4.as_ref() {
+                set_socket_mark(socket.as_raw_fd(), mark)?;
+            }
+            if let Some(socket) = udp_v6.as_ref() {
+                set_socket_mark(socket.as_raw_fd(), mark)?;
+            }
+        }
         let tun = open_tun(tun_name)?;
         Ok(Self {
             relay: Mutex::default(),
@@ -138,7 +151,7 @@ impl PacketIo {
             return Ok(None);
         }
         let timeout_ms = timeout
-            .map(|timeout| timeout.as_millis() as i32)
+            .map(|timeout| i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX))
             .unwrap_or(-1);
         let mut events: [libc::epoll_event; 8] = std::array::from_fn(|_| unsafe {
             MaybeUninit::<libc::epoll_event>::zeroed().assume_init()
@@ -204,36 +217,59 @@ impl PacketIo {
     }
 
     pub(crate) fn relay_dont_fragment(&self, enabled: bool) -> io::Result<()> {
-        let value = if enabled {
+        let v4_value: libc::c_int = if enabled {
             libc::IP_PMTUDISC_DO
         } else {
             libc::IP_PMTUDISC_WANT
         };
-        for (socket, level, option) in [
-            (
-                self.udp_v4.as_ref(),
-                libc::IPPROTO_IP,
-                libc::IP_MTU_DISCOVER,
-            ),
-            (
-                self.udp_v6.as_ref(),
-                libc::IPPROTO_IPV6,
-                libc::IPV6_MTU_DISCOVER,
-            ),
-        ] {
-            if let Some(socket) = socket {
-                if unsafe {
-                    libc::setsockopt(
-                        socket.as_raw_fd(),
-                        level,
-                        option,
-                        (&value as *const i32).cast(),
-                        4,
-                    )
-                } != 0
-                {
-                    return Err(io::Error::last_os_error());
+        let v6_value: libc::c_int = if enabled {
+            libc::IPV6_PMTUDISC_DO
+        } else {
+            libc::IPV6_PMTUDISC_WANT
+        };
+        if let Some(socket) = self.udp_v4.as_ref() {
+            if unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_MTU_DISCOVER,
+                    (&v4_value as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&v4_value) as libc::socklen_t,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if let Some(socket) = self.udp_v6.as_ref() {
+            if unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_MTU_DISCOVER,
+                    (&v6_value as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&v6_value) as libc::socklen_t,
+                )
+            } != 0
+            {
+                let error = io::Error::last_os_error();
+                if let Some(v4) = self.udp_v4.as_ref() {
+                    let rollback: libc::c_int = if enabled {
+                        libc::IP_PMTUDISC_WANT
+                    } else {
+                        libc::IP_PMTUDISC_DO
+                    };
+                    let _ = unsafe {
+                        libc::setsockopt(
+                            v4.as_raw_fd(),
+                            libc::IPPROTO_IP,
+                            libc::IP_MTU_DISCOVER,
+                            (&rollback as *const libc::c_int).cast(),
+                            std::mem::size_of_val(&rollback) as libc::socklen_t,
+                        )
+                    };
                 }
+                return Err(error);
             }
         }
         Ok(())
@@ -263,18 +299,24 @@ impl PacketIo {
 
     /// Write one complete IP packet to the TUN device.
     pub(crate) fn write_tun(&self, packet: &[u8]) -> io::Result<()> {
-        let written =
-            unsafe { libc::write(self.tun.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
-        if written < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            let written =
+                unsafe { libc::write(self.tun.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+            if written < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if written as usize != packet.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "TUN accepted only part of an IP packet",
+                ));
+            }
+            return Ok(());
         }
-        if written as usize != packet.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "TUN accepted only part of an IP packet",
-            ));
-        }
-        Ok(())
     }
 
     /// Mark the backend stopped and wake every worker blocked in epoll.
@@ -291,6 +333,25 @@ impl PacketIo {
             signal_eventfd(wake.as_raw_fd());
             true
         });
+    }
+}
+
+// Apply a Linux firewall mark (SO_MARK) so WireGuard/STUN/relay packets bypass VPN routing.
+fn set_socket_mark(fd: libc::c_int, mark: u32) -> io::Result<()> {
+    let value: libc::c_uint = mark;
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&value as *const libc::c_uint).cast(),
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -366,7 +427,7 @@ fn bind_v6(address: SocketAddrV6) -> io::Result<UdpSocket> {
     let address = libc::sockaddr_in6 {
         sin6_family: libc::AF_INET6 as libc::sa_family_t,
         sin6_port: address.port().to_be(),
-        sin6_flowinfo: address.flowinfo(),
+        sin6_flowinfo: address.flowinfo().to_be(),
         sin6_addr: libc::in6_addr {
             s6_addr: address.ip().octets(),
         },
@@ -425,9 +486,9 @@ fn read_event(
     };
     if received.is_some() {
         worker.next_poll_index = match token {
-            EVENT_UDP4 => 0,
-            EVENT_UDP6 => 1,
-            _ => 2,
+            EVENT_UDP4 => 1,
+            EVENT_UDP6 => 2,
+            _ => 0,
         };
     }
     Ok(received)
@@ -479,7 +540,11 @@ fn open_tun(name: &str) -> io::Result<File> {
 // Register a descriptor with a stable event token in one worker's epoll set.
 fn add_epoll_fd(epoll_fd: libc::c_int, fd: libc::c_int, token: u64) -> io::Result<()> {
     let mut event = unsafe { MaybeUninit::<libc::epoll_event>::zeroed().assume_init() };
-    event.events = libc::EPOLLIN as u32;
+    event.events = if token == EVENT_WAKE {
+        libc::EPOLLIN as u32
+    } else {
+        (libc::EPOLLIN | libc::EPOLLEXCLUSIVE) as u32
+    };
     event.u64 = token;
     let result = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, fd, &mut event) };
     if result < 0 {

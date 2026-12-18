@@ -67,9 +67,12 @@ export function filesScreen({$, localServiceSettings, serviceDataAvailable, toke
       const xml = new DOMParser().parseFromString(await response.text(), "application/xml");
       if (fileListing !== listing) return;
       if (xml.querySelector("parsererror")) throw new Error("Некорректный ответ WebDAV");
+      const safeDecode = (segment) => {
+        try { return decodeURIComponent(segment); } catch { return segment; }
+      };
       const rows = [...xml.getElementsByTagNameNS("DAV:", "response")].map((item) => {
         const href = item.getElementsByTagNameNS("DAV:", "href")[0]?.textContent || "";
-        const name = decodeURIComponent(href.replace(/\/$/, "").split("/").pop() || "");
+        const name = safeDecode(href.replace(/\/$/, "").split("/").pop() || "");
         const directory = !!item.getElementsByTagNameNS("DAV:", "collection")[0];
         return { name, directory };
       }).filter((item, index) => index > 0 && item.name).sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, "ru"));
@@ -78,7 +81,20 @@ export function filesScreen({$, localServiceSettings, serviceDataAvailable, toke
         const row = document.createElement("div"); row.className = "device-row"; row.setAttribute("role", "row");
         const name = document.createElement("button"); name.className = "text-link plain-button"; name.textContent = `${item.directory ? "📁" : "📄"} ${item.name}`;
         if (item.directory) name.onclick = () => { filePath.push(item.name); loadFiles(); };
-        else name.onclick = async () => { const download = await filesRequest("GET", [...filePath, item.name]); const blob = await download.blob(); const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = item.name; link.click(); URL.revokeObjectURL(link.href); };
+        else name.onclick = async () => {
+          try {
+            const download = await filesRequest("GET", [...filePath, item.name]);
+            const blob = await download.blob();
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = item.name;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          } catch (error) {
+            fileStatus(error.message, true);
+          }
+        };
         row.append(name);
         if (item.directory) { const open = document.createElement("span"); open.className = "muted"; open.textContent = "Каталог"; row.append(open); }
         const actions = document.createElement("span"); actions.className = "row-actions";

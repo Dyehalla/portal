@@ -1121,12 +1121,21 @@ dependencies = [
 name = "portal-net"
 version = "0.1.0"
 dependencies = [
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
  "portal",
  "relay-protocol",
  "reqwest",
  "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-rustls",
  "x25519-dalek",
  "zeroize",
 ]

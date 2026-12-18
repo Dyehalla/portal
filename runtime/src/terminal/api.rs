@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    process::Stdio,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -19,13 +18,9 @@ use axum::{
 use portal_net::model::TERMINAL_SERVICE;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    process::Command,
-    sync::Mutex,
-};
+use tokio::{net::TcpStream, sync::Mutex};
 
+use super::session::{Frame, clamp_dimension, read_frame, write_frame};
 use crate::{
     api::{ApiState, MAX_REQUEST_BYTES, api_error},
     management::CommandResponse,
@@ -39,7 +34,10 @@ pub(crate) struct Sessions {
 
 pub(crate) fn protected_routes() -> Router<ApiState> {
     Router::new()
-        .route("/api/v1/terminal/session", post(create_terminal_session))
+        .route(
+            "/api/v1/terminal/session",
+            post(create_terminal_session).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
         .route(
             "/api/v1/local-terminal",
             get(local_terminal_settings)
@@ -94,7 +92,6 @@ pub(crate) fn public_routes() -> Router<ApiState> {
 struct TerminalTicket {
     device_id: String,
     target: SocketAddr,
-    user: String,
     expires_at: Instant,
 }
 
@@ -103,6 +100,7 @@ struct TerminalTicket {
 struct TerminalSessionRequest {
     device_id: String,
     #[serde(default)]
+    #[allow(dead_code)]
     user: Option<String>,
 }
 
@@ -129,33 +127,16 @@ async fn create_terminal_session(
             "некорректный идентификатор устройства",
         ));
     }
-    let user = request.user.unwrap_or_else(|| "portal".to_owned());
-    if !super::valid_user_name(&user) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "некорректное имя пользователя терминала",
-        ));
-    }
     if state.terminal.active.load(Ordering::Acquire) >= super::session::MAX_SESSIONS {
         return Err(api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "достигнут лимит одновременных терминальных сессий",
         ));
     }
-    let target = state
+    let (target, _reconnected) = state
         .connect_service(&agent, &request.device_id, TERMINAL_SERVICE)
         .await
         .map_err(|(status, error)| api_error(status, &error))?;
-    // The listener may have stopped while its last announcement is still valid.
-    if !tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target))
-        .await
-        .is_ok_and(|result| result.is_ok())
-    {
-        return Err(api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Терминал недоступен на этом устройстве",
-        ));
-    }
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     let ticket = bytes
@@ -175,7 +156,6 @@ async fn create_terminal_session(
         TerminalTicket {
             device_id: request.device_id,
             target,
-            user,
             expires_at: Instant::now() + Duration::from_secs(super::session::SESSION_TTL_SECONDS),
         },
     );
@@ -187,15 +167,27 @@ async fn create_terminal_session(
     }))
 }
 
+struct ActiveSessionGuard(std::sync::Arc<Sessions>);
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn terminal_websocket(
     State(state): State<ApiState>,
     upgrade: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| terminal_socket(socket, state))
+    upgrade
+        .max_message_size(super::session::MAX_INPUT_FRAME * 2)
+        .on_upgrade(move |socket| terminal_socket(socket, state))
 }
 
 async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
-    let Some(Ok(Message::Text(first))) = socket.recv().await else {
+    let Ok(Some(Ok(Message::Text(first)))) =
+        tokio::time::timeout(Duration::from_secs(5), socket.recv()).await
+    else {
         return;
     };
     let request: serde_json::Value = match serde_json::from_str(&first) {
@@ -229,7 +221,20 @@ async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
             .await;
         return;
     };
-    if state.service_target(&session.device_id, TERMINAL_SERVICE, true) != Ok(session.target) {
+    let cols = clamp_dimension(request.get("cols").and_then(|v| v.as_u64()), 80, 20, 500);
+    let rows = clamp_dimension(request.get("rows").and_then(|v| v.as_u64()), 24, 5, 200);
+    let target_ok = match state.service_target(&session.device_id, TERMINAL_SERVICE, true) {
+        Ok(target) => target == session.target,
+        Err((StatusCode::BAD_GATEWAY, _)) => match state.active_agent().await {
+            Some(agent) => state
+                .connect_service(&agent, &session.device_id, TERMINAL_SERVICE)
+                .await
+                .is_ok_and(|(target, _)| target == session.target),
+            None => false,
+        },
+        Err(_) => false,
+    };
+    if !target_ok {
         let _ = socket
             .send(Message::Text(
                 r#"{"type":"error","message":"Терминал недоступен на этом устройстве"}"#.into(),
@@ -237,44 +242,7 @@ async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
             .await;
         return;
     }
-    let host = match session.target.ip() {
-        std::net::IpAddr::V4(address) => address.to_string(),
-        std::net::IpAddr::V6(address) => format!("[{address}]"),
-    };
-    let mut child = match Command::new("ssh")
-        .args([
-            "-tt",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ConnectTimeout=12",
-            "-p",
-            &session.target.port().to_string(),
-            &format!("{}@{host}", session.user),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            let message = serde_json::json!({"type":"error", "message": format!("could not start ssh: {error}")}).to_string();
-            let _ = socket.send(Message::Text(message.into())).await;
-            return;
-        }
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        return;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        return;
-    };
-    let Some(mut stderr) = child.stderr.take() else {
-        return;
-    };
+
     if state
         .terminal
         .active
@@ -283,7 +251,6 @@ async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
         })
         .is_err()
     {
-        let _ = child.kill().await;
         let _ = socket
             .send(Message::Text(
                 r#"{"type":"error","message":"terminal session limit reached"}"#.into(),
@@ -291,85 +258,152 @@ async fn terminal_socket(mut socket: WebSocket, state: ApiState) {
             .await;
         return;
     }
-    let active_guard = &state.terminal.active;
-    let mut connected = false;
-    let mut stdout_buffer = vec![0u8; super::session::MAX_OUTPUT_FRAME];
-    let mut stderr_buffer = vec![0u8; super::session::MAX_STDERR_FRAME];
-    let mut stdout_open = true;
-    let mut stderr_open = true;
+    let _active_guard = ActiveSessionGuard(std::sync::Arc::clone(&state.terminal));
+
+    let stream = match tokio::time::timeout(
+        Duration::from_secs(12),
+        TcpStream::connect(session.target),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            let message = serde_json::json!({
+                "type": "error",
+                "message": format!("Не удалось подключиться к терминалу: {error}")
+            })
+            .to_string();
+            let _ = socket.send(Message::Text(message)).await;
+            return;
+        }
+        Err(_) => {
+            let _ = socket
+                .send(Message::Text(
+                    r#"{"type":"error","message":"Таймаут подключения к терминалу"}"#.into(),
+                ))
+                .await;
+            return;
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    let (mut remote_reader, mut remote_writer) = stream.into_split();
+
+    if write_frame(&mut remote_writer, &Frame::Open { cols, rows })
+        .await
+        .is_err()
+    {
+        let _ = socket
+            .send(Message::Text(
+                r#"{"type":"error","message":"Не удалось открыть сессию терминала"}"#.into(),
+            ))
+            .await;
+        return;
+    }
+
+    match tokio::time::timeout(Duration::from_secs(10), read_frame(&mut remote_reader)).await {
+        Ok(Ok(Some(Frame::Ready))) => {
+            let status = Message::Text(r#"{"type":"status","status":"connected"}"#.into());
+            if socket.send(status).await.is_err() {
+                let _ = write_frame(&mut remote_writer, &Frame::Close).await;
+                return;
+            }
+        }
+        Ok(Ok(Some(Frame::Error(msg)))) => {
+            let message = serde_json::json!({"type": "error", "message": msg}).to_string();
+            let _ = socket.send(Message::Text(message)).await;
+            return;
+        }
+        _ => {
+            let _ = socket
+                .send(Message::Text(
+                    r#"{"type":"error","message":"Удалённый терминал не ответил на рукопожатие"}"#
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+    }
+
     let idle_timeout = Duration::from_secs(super::session::IDLE_TIMEOUT_SECONDS);
     let mut idle = Box::pin(tokio::time::sleep(idle_timeout));
+
     loop {
         tokio::select! {
             message = socket.recv() => {
-                let input = match message {
+                match message {
                     Some(Ok(Message::Binary(bytes))) => {
                         if bytes.len() > super::session::MAX_INPUT_FRAME { break; }
-                        bytes
+                        if write_frame(&mut remote_writer, &Frame::Data(bytes)).await.is_err() {
+                            break;
+                        }
                     }
                     Some(Ok(Message::Text(text))) => {
                         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
                         match value.get("type").and_then(|kind| kind.as_str()) {
                             Some("input") => match value["data"].take() {
-                                serde_json::Value::String(data) => data.into_bytes(),
+                                serde_json::Value::String(data) => {
+                                    if data.len() > super::session::MAX_INPUT_FRAME {
+                                        break;
+                                    }
+                                    if write_frame(&mut remote_writer, &Frame::Data(data.into_bytes())).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 _ => continue,
                             },
-                            Some("close") => break,
-                            // ssh -tt handles the terminal independently of resize events.
+                            Some("resize") => {
+                                let cols = clamp_dimension(value.get("cols").and_then(|v| v.as_u64()), 80, 20, 500);
+                                let rows = clamp_dimension(value.get("rows").and_then(|v| v.as_u64()), 24, 5, 200);
+                                if write_frame(&mut remote_writer, &Frame::Resize { cols, rows }).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some("close") => {
+                                let _ = write_frame(&mut remote_writer, &Frame::Close).await;
+                                break;
+                            }
                             _ => continue,
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        let _ = write_frame(&mut remote_writer, &Frame::Close).await;
+                        break;
+                    }
                     _ => continue,
-                };
-                if stdin.write_all(&input).await.is_err() { break; }
+                }
             }
-            result = stdout.read(&mut stdout_buffer), if stdout_open => {
-                match result {
-                    Ok(0) => { stdout_open = false; continue; },
-                    Ok(size) => {
-                        if !connected {
-                            let status = Message::Text(r#"{"type":"status","status":"connected"}"#.into());
-                            if socket.send(status).await.is_err() {
-                                break;
-                            }
-                            connected = true;
-                        }
-                        if socket.send(Message::Binary(stdout_buffer[..size].to_vec())).await.is_err() {
+            frame = read_frame(&mut remote_reader) => {
+                match frame {
+                    Ok(Some(Frame::Output(bytes))) => {
+                        if socket.send(Message::Binary(bytes)).await.is_err() {
+                            let _ = write_frame(&mut remote_writer, &Frame::Close).await;
                             break;
                         }
                     }
-                    Err(_) => break,
-                }
-            }
-            result = stderr.read(&mut stderr_buffer), if stderr_open => {
-                match result {
-                    Ok(0) => { stderr_open = false; continue; }
-                    Ok(size) => {
-                        let message = serde_json::json!({"type":"stderr", "data": String::from_utf8_lossy(&stderr_buffer[..size])}).to_string();
-                        if socket.send(Message::Text(message.into())).await.is_err() { break; }
+                    Ok(Some(Frame::Exit(code))) => {
+                        let message = serde_json::json!({"type": "exit", "status": code}).to_string();
+                        let _ = socket.send(Message::Text(message)).await;
+                        break;
                     }
-                    Err(_) => break,
+                    Ok(Some(Frame::Error(msg))) => {
+                        let message = serde_json::json!({"type": "error", "message": msg}).to_string();
+                        let _ = socket.send(Message::Text(message)).await;
+                        break;
+                    }
+                    Ok(None) | Err(_) => break,
+                    _ => continue,
                 }
-            }
-            result = child.wait() => {
-                let code = result.ok().and_then(|status| status.code()).unwrap_or(1);
-                let message = serde_json::json!({"type":"exit", "status": code}).to_string();
-                let _ = socket.send(Message::Text(message.into())).await;
-                break;
             }
             _ = &mut idle => {
-                let message = serde_json::json!({"type":"status", "status":"stale"}).to_string();
-                let _ = socket.send(Message::Text(message.into())).await;
+                let message = serde_json::json!({"type": "status", "status": "stale"}).to_string();
+                let _ = socket.send(Message::Text(message)).await;
+                let _ = write_frame(&mut remote_writer, &Frame::Close).await;
                 break;
             }
         }
         idle.as_mut()
             .reset(tokio::time::Instant::now() + idle_timeout);
     }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    active_guard.fetch_sub(1, Ordering::AcqRel);
 }
 
 async fn xterm_javascript() -> impl IntoResponse {
@@ -391,4 +425,49 @@ async fn terminal_javascript() -> impl IntoResponse {
         [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../../web/terminal.js"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use tokio::io::unix::AsyncFd;
+
+    use super::super::session::{open_pty, read_pty, set_pty_size};
+
+    #[tokio::test]
+    async fn pty_supports_resize_io_and_clean_eof() {
+        let (master, slave) = open_pty(100, 30).unwrap();
+        set_pty_size(&master, 120, 40).unwrap();
+        let mut winsize = std::mem::MaybeUninit::<libc::winsize>::zeroed();
+        assert_eq!(
+            unsafe {
+                libc::ioctl(
+                    master.as_raw_fd(),
+                    libc::TIOCGWINSZ as _,
+                    winsize.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let winsize = unsafe { winsize.assume_init() };
+        assert_eq!((winsize.ws_col, winsize.ws_row), (120, 40));
+
+        let pty = AsyncFd::new(master).unwrap();
+        let mut slave_file = std::fs::File::from(slave);
+        use std::io::Write;
+        slave_file.write_all(b"hello portal\n").unwrap();
+        drop(slave_file);
+
+        let mut output = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let n = read_pty(&pty, &mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            output.extend_from_slice(&buf[..n]);
+        }
+        assert!(String::from_utf8_lossy(&output).contains("hello portal"));
+    }
 }

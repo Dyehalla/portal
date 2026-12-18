@@ -9,10 +9,34 @@ const CHECK_DIRECT: Duration = Duration::from_secs(8);
 const CHECK_RELAY: Duration = Duration::from_secs(5);
 const BACKOFF: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug)]
-pub struct PeerPath {
-    pub state: &'static str,
-    pub endpoint: Option<SocketAddr>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerPath {
+    Direct(SocketAddr),
+    Relayed(SocketAddr),
+    Probing,
+    Offline,
+}
+
+impl PeerPath {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct(_) => "direct",
+            Self::Relayed(_) => "relayed",
+            Self::Probing => "probing",
+            Self::Offline => "offline",
+        }
+    }
+
+    pub fn endpoint(self) -> Option<SocketAddr> {
+        match self {
+            Self::Direct(endpoint) | Self::Relayed(endpoint) => Some(endpoint),
+            Self::Probing | Self::Offline => None,
+        }
+    }
+
+    pub fn is_connected(self) -> bool {
+        matches!(self, Self::Direct(_) | Self::Relayed(_))
+    }
 }
 
 #[derive(Default)]
@@ -40,7 +64,7 @@ impl DirectPath {
     }
 
     pub fn request_probe(&mut self, now: Instant) {
-        if self.snapshot(now).state != "direct" && self.round.is_none() {
+        if !matches!(self.snapshot(now), PeerPath::Direct(_)) && self.round.is_none() {
             self.next = Some(now);
         }
     }
@@ -125,27 +149,20 @@ impl DirectPath {
         relay: Option<(SocketAddr, Instant)>,
     ) -> PeerPath {
         if configured {
-            if self.direct_fresh(now, true) {
-                return PeerPath {
-                    state: "direct",
-                    endpoint: self.verified.map(|(addr, _)| addr),
-                };
+            if self.direct_fresh(now, true)
+                && let Some((endpoint, _)) = self.verified
+            {
+                return PeerPath::Direct(endpoint);
             }
             if let Some((endpoint, registration)) = relay
                 && self.relay_fresh(now, registration)
             {
-                return PeerPath {
-                    state: "relayed",
-                    endpoint: Some(endpoint),
-                };
+                return PeerPath::Relayed(endpoint);
             }
-            return PeerPath {
-                state: if self.round.is_some() || relay.is_some() {
-                    "probing"
-                } else {
-                    "offline"
-                },
-                endpoint: None,
+            return if self.round.is_some() || relay.is_some() {
+                PeerPath::Probing
+            } else {
+                PeerPath::Offline
             };
         }
         self.snapshot(now)
@@ -155,18 +172,12 @@ impl DirectPath {
         if let Some((endpoint, time)) = self.verified
             && now.duration_since(time) < FRESH
         {
-            return PeerPath {
-                state: "direct",
-                endpoint: Some(endpoint),
-            };
+            return PeerPath::Direct(endpoint);
         }
-        PeerPath {
-            state: if self.round.is_some() {
-                "probing"
-            } else {
-                "offline"
-            },
-            endpoint: None,
+        if self.round.is_some() {
+            PeerPath::Probing
+        } else {
+            PeerPath::Offline
         }
     }
 
@@ -212,22 +223,19 @@ mod tests {
         let mut path = DirectPath::default();
         path.configure(vec![a, b], now);
         assert_eq!(path.probes(now), [a, b]);
-        assert_eq!(path.snapshot(now).state, "probing");
+        assert_eq!(path.snapshot(now), PeerPath::Probing);
         assert!(path.probes(now + Duration::from_secs(1)).is_empty());
         assert!(path.probes(now + ROUND).is_empty());
-        assert_eq!(path.snapshot(now + ROUND).state, "offline");
+        assert_eq!(path.snapshot(now + ROUND), PeerPath::Offline);
         assert!(
             path.probes(now + ROUND + BACKOFF - Duration::from_secs(1))
                 .is_empty()
         );
         assert_eq!(path.probes(now + ROUND + BACKOFF), [a, b]);
         path.received(b, now + ROUND + BACKOFF);
-        assert_eq!(path.snapshot(now + ROUND + BACKOFF).endpoint, Some(b));
+        assert_eq!(path.snapshot(now + ROUND + BACKOFF), PeerPath::Direct(b));
         assert!(path.probes(now + ROUND + BACKOFF).is_empty());
-        assert_eq!(
-            path.snapshot(now + ROUND + BACKOFF + FRESH).state,
-            "offline"
-        );
+        assert_eq!(path.snapshot(now + ROUND + BACKOFF + FRESH), PeerPath::Offline);
         assert_eq!(path.probes(now + ROUND + BACKOFF + FRESH), [a, b]);
     }
 }

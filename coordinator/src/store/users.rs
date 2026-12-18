@@ -43,7 +43,7 @@ impl Store {
                 return Err(Error::unauthorized());
             }
             if let Ok(user) = authenticated_user(&tx, credential) {
-                if user.name != name {
+                if !user.name.eq_ignore_ascii_case(&name) {
                     return Err(Error::conflict("registration account mismatch"));
                 }
                 return Ok(RegisteredUser {

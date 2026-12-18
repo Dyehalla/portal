@@ -1,8 +1,12 @@
 //! A small, sandboxed WebDAV service bound to Portal virtual addresses.
+use std::ffi::CString;
 use std::io::ErrorKind;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -12,7 +16,7 @@ use axum::response::Response;
 use axum::routing::any;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
 
@@ -21,6 +25,7 @@ use crate::services::NetworkService;
 use portal_net::model::FILE_SERVICE;
 
 const MAX_XML_BYTES: usize = 256 * 1024;
+const FORBIDDEN_ROOTS: [&str; 7] = ["/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/run"];
 
 fn validate_root(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
@@ -28,8 +33,12 @@ fn validate_root(path: &Path) -> Result<PathBuf, String> {
     }
     let inaccessible = |error| format!("Папка недоступна: {error}");
     let root = path.canonicalize().map_err(inaccessible)?;
-    if root.parent().is_none() {
-        return Err("Выберите отдельную папку, отличную от корня файловой системы".into());
+    if root.parent().is_none()
+        || FORBIDDEN_ROOTS
+            .iter()
+            .any(|blocked| root == Path::new(blocked) || root.starts_with(blocked))
+    {
+        return Err("Выберите отдельную папку, отличную от системных каталогов".into());
     }
     std::fs::read_dir(&root).map_err(inaccessible)?;
     Ok(root)
@@ -76,19 +85,6 @@ impl FileServiceSupervisor {
     }
     pub(crate) fn root_dir(&self) -> PathBuf {
         self.config.borrow().root_dir.clone()
-    }
-
-    pub(crate) fn load_saved_root(path: &Path) -> Result<Option<PathBuf>, String> {
-        if !path.try_exists().map_err(|error| error.to_string())? {
-            return Ok(None);
-        }
-        let bytes = crate::private_file::read(path, 64 * 1024)?;
-        let root: PathBuf = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("invalid saved file service root: {error}"))?;
-        if !root.is_absolute() || root.parent().is_none() {
-            return Err("invalid saved file service root".into());
-        }
-        Ok(Some(root))
     }
 
     pub(crate) fn set_root_dir(
@@ -169,12 +165,16 @@ impl FileServiceSupervisor {
             let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
             listeners.push(listener);
         }
+        let connections = Arc::new(Semaphore::new(config.max_connections.max(1) as usize));
         self.tasks = listeners
             .into_iter()
             .map(|listener| {
                 tokio::spawn(serve_listener(
                     listener,
-                    self.config.subscribe(),
+                    WebDavState {
+                        config: self.config.subscribe(),
+                        connections: connections.clone(),
+                    },
                     shutdown.subscribe(),
                 ))
             })
@@ -232,15 +232,21 @@ impl Drop for FileServiceSupervisor {
     }
 }
 
+#[derive(Clone)]
+struct WebDavState {
+    config: watch::Receiver<Arc<FileServiceConfig>>,
+    connections: Arc<Semaphore>,
+}
+
 async fn serve_listener(
     listener: TcpListener,
-    config: watch::Receiver<Arc<FileServiceConfig>>,
+    state: WebDavState,
     mut shutdown: watch::Receiver<bool>,
 ) {
     // Router в axum 0.7 не принимает синтаксис /{*path} (это axum 0.8).
     // fallback ловит любой путь и работает в обеих версиях: разбор пути всё
     // равно делает сам обработчик через request.uri().path().
-    let app = Router::new().fallback(any(webdav)).with_state(config);
+    let app = Router::new().fallback(any(webdav)).with_state(state);
     let _ = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown.wait_for(|closed| *closed).await;
@@ -272,17 +278,21 @@ const DAV_METHODS: [(&str, DavMethod, bool); 8] = [
 ];
 
 async fn webdav(
-    axum::extract::State(config): axum::extract::State<watch::Receiver<Arc<FileServiceConfig>>>,
+    axum::extract::State(state): axum::extract::State<WebDavState>,
     request: Request,
 ) -> Response {
+    let Ok(Ok(_permit)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.connections.clone().acquire_owned(),
+    )
+    .await
+    else {
+        return response(StatusCode::SERVICE_UNAVAILABLE, "too many connections", []);
+    };
     // Keep a single configuration for the lifetime of this request, including MOVE.
-    let config = config.borrow().clone();
+    let config = state.config.borrow().clone();
     let path = match request_path(request.uri().path()) {
         Ok(path) => path,
-        Err(response) => return response,
-    };
-    let target = match safe_path(&config.root_dir, &path) {
-        Ok(target) => target,
         Err(response) => return response,
     };
     let Some((_, method, writes)) = DAV_METHODS
@@ -294,6 +304,7 @@ async fn webdav(
     if *writes && config.read_only {
         return response(StatusCode::FORBIDDEN, "file service is read-only", []);
     }
+    let idle_timeout = Duration::from_secs(config.idle_timeout_seconds.max(1) as u64);
     match method {
         DavMethod::Options => {
             let allowed = DAV_METHODS.map(|(name, _, _)| name).join(", ");
@@ -303,20 +314,30 @@ async fn webdav(
                 [("allow", allowed.as_str()), ("dav", "1")],
             )
         }
-        DavMethod::Propfind => propfind(&target, &path, request.headers()).await,
+        DavMethod::Propfind => propfind(&config.root_dir, &path, request.headers()).await,
         DavMethod::Get | DavMethod::Head => {
             get_file(
-                &target,
+                &config.root_dir,
+                &path,
                 request.headers(),
                 matches!(method, DavMethod::Head),
                 config.max_file_size,
             )
             .await
         }
-        DavMethod::Put => put_file(&target, request, config.max_file_size).await,
-        DavMethod::Mkcol => create_dir(&target).await,
-        DavMethod::Delete => delete_entry(&target).await,
-        DavMethod::Move => move_entry(&target, request.headers(), &config.root_dir).await,
+        DavMethod::Put => {
+            put_file(
+                &config.root_dir,
+                &path,
+                request,
+                config.max_file_size,
+                idle_timeout,
+            )
+            .await
+        }
+        DavMethod::Mkcol => create_dir(&config.root_dir, &path).await,
+        DavMethod::Delete => delete_entry(&config.root_dir, &path).await,
+        DavMethod::Move => move_entry(&config.root_dir, &path, request.headers()).await,
     }
 }
 
@@ -340,6 +361,106 @@ fn request_path(value: &str) -> Result<PathBuf, Response> {
     Ok(path)
 }
 
+fn c_component(os: &std::ffi::OsStr) -> Result<CString, Response> {
+    CString::new(os.as_bytes()).map_err(|_| response(StatusCode::FORBIDDEN, "invalid path", []))
+}
+
+fn split_parent_and_name(relative: &Path) -> Result<(&Path, CString), Response> {
+    let name = relative
+        .file_name()
+        .ok_or_else(|| response(StatusCode::FORBIDDEN, "cannot modify file root", []))?;
+    let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+    Ok((parent, c_component(name)?))
+}
+
+fn open_dir_confined(
+    root: &Path,
+    relative: &Path,
+    create_missing: bool,
+) -> Result<OwnedFd, Response> {
+    let root_c = c_component(root.as_os_str())?;
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if root_fd < 0 {
+        return Err(response(StatusCode::FORBIDDEN, "file root unavailable", []));
+    }
+    let mut current = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    for component in relative.components() {
+        let Component::Normal(value) = component else {
+            return Err(response(StatusCode::FORBIDDEN, "invalid path", []));
+        };
+        let name = c_component(value)?;
+        let mut next = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if next < 0 && create_missing {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::NotFound {
+                let mk = unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o755) };
+                if mk < 0 && std::io::Error::last_os_error().kind() != ErrorKind::AlreadyExists {
+                    return Err(response(
+                        StatusCode::CONFLICT,
+                        "parent directory unavailable",
+                        [],
+                    ));
+                }
+                next = unsafe {
+                    libc::openat(
+                        current.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    )
+                };
+            }
+        }
+        if next < 0 {
+            let code = std::io::Error::last_os_error().raw_os_error();
+            return Err(match code {
+                Some(libc::ELOOP) => {
+                    response(StatusCode::FORBIDDEN, "symbolic links are not allowed", [])
+                }
+                Some(libc::ENOENT) => response(StatusCode::NOT_FOUND, "not found", []),
+                _ => response(StatusCode::FORBIDDEN, "directory unavailable", []),
+            });
+        }
+        current = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    Ok(current)
+}
+
+fn lstat_at(dir_fd: &OwnedFd, name: &CString) -> std::io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    let result = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { stat.assume_init() })
+    }
+}
+
+fn is_symlink_stat(stat: &libc::stat) -> bool {
+    (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+fn is_dir_stat(stat: &libc::stat) -> bool {
+    (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR
+}
+
 fn safe_path(root: &Path, relative: &Path) -> Result<PathBuf, Response> {
     let mut current = root.to_path_buf();
     for component in relative.components() {
@@ -360,7 +481,29 @@ fn safe_path(root: &Path, relative: &Path) -> Result<PathBuf, Response> {
     Ok(current)
 }
 
-async fn propfind(target: &Path, relative: &Path, headers: &HeaderMap) -> Response {
+struct TempFileGuard {
+    dir_fd: OwnedFd,
+    name: CString,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                libc::unlinkat(self.dir_fd.as_raw_fd(), self.name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+async fn propfind(root: &Path, relative: &Path, headers: &HeaderMap) -> Response {
     let depth = headers
         .get("depth")
         .and_then(|v| v.to_str().ok())
@@ -368,19 +511,45 @@ async fn propfind(target: &Path, relative: &Path, headers: &HeaderMap) -> Respon
     if depth != "0" && depth != "1" {
         return response(StatusCode::BAD_REQUEST, "unsupported PROPFIND depth", []);
     }
-    let metadata = match tokio::fs::metadata(target).await {
+    let is_directory = if relative.as_os_str().is_empty() {
+        if let Err(err) = open_dir_confined(root, Path::new(""), false) {
+            return err;
+        }
+        true
+    } else {
+        let (parent, name) = match split_parent_and_name(relative) {
+            Ok(parts) => parts,
+            Err(err) => return err,
+        };
+        let parent_fd = match open_dir_confined(root, parent, false) {
+            Ok(fd) => fd,
+            Err(err) => return err,
+        };
+        match lstat_at(&parent_fd, &name) {
+            Ok(stat) if is_symlink_stat(&stat) => {
+                return response(StatusCode::FORBIDDEN, "symbolic links are not allowed", []);
+            }
+            Ok(stat) => is_dir_stat(&stat),
+            Err(_) => return response(StatusCode::NOT_FOUND, "not found", []),
+        }
+    };
+    let target = match safe_path(root, relative) {
         Ok(value) => value,
+        Err(err) => return err,
+    };
+    let metadata = match tokio::fs::symlink_metadata(&target).await {
+        Ok(value) if !value.file_type().is_symlink() => value,
+        Ok(_) => return response(StatusCode::FORBIDDEN, "symbolic links are not allowed", []),
         Err(_) => return response(StatusCode::NOT_FOUND, "not found", []),
     };
-    let is_directory = metadata.is_dir();
     let mut entries = vec![(relative.to_path_buf(), metadata)];
     if depth == "1" && is_directory {
-        let mut directory = match tokio::fs::read_dir(target).await {
+        let mut directory = match tokio::fs::read_dir(&target).await {
             Ok(value) => value,
             Err(_) => return response(StatusCode::FORBIDDEN, "directory unavailable", []),
         };
         while let Ok(Some(entry)) = directory.next_entry().await {
-            if let Ok(metadata) = entry.metadata().await {
+            if let Ok(metadata) = tokio::fs::symlink_metadata(entry.path()).await {
                 if !metadata.file_type().is_symlink() {
                     entries.push((relative.join(entry.file_name()), metadata));
                 }
@@ -411,8 +580,41 @@ async fn propfind(target: &Path, relative: &Path, headers: &HeaderMap) -> Respon
     )
 }
 
-async fn get_file(target: &Path, _headers: &HeaderMap, head: bool, max_size: u64) -> Response {
-    let metadata = match tokio::fs::metadata(target).await {
+async fn get_file(
+    root: &Path,
+    relative: &Path,
+    headers: &HeaderMap,
+    head: bool,
+    max_size: u64,
+) -> Response {
+    let (parent, name) = match split_parent_and_name(relative) {
+        Ok(parts) => parts,
+        Err(_) => return response(StatusCode::CONFLICT, "not a file", []),
+    };
+    let parent_fd = match open_dir_confined(root, parent, false) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return match code {
+            Some(libc::ELOOP) => {
+                response(StatusCode::FORBIDDEN, "symbolic links are not allowed", [])
+            }
+            Some(libc::ENOENT) => response(StatusCode::NOT_FOUND, "not found", []),
+            _ => response(StatusCode::FORBIDDEN, "file unavailable", []),
+        };
+    }
+    let std_file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut file = tokio::fs::File::from_std(std_file);
+    let metadata = match file.metadata().await {
         Ok(value) => value,
         Err(_) => return response(StatusCode::NOT_FOUND, "not found", []),
     };
@@ -422,7 +624,7 @@ async fn get_file(target: &Path, _headers: &HeaderMap, head: bool, max_size: u64
     if metadata.len() > max_size {
         return response(StatusCode::PAYLOAD_TOO_LARGE, "file is too large", []);
     }
-    let range = _headers
+    let range = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_range(value, metadata.len()));
@@ -431,7 +633,10 @@ async fn get_file(target: &Path, _headers: &HeaderMap, head: bool, max_size: u64
         .unwrap_or((StatusCode::OK, 0, metadata.len()));
     let mut builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_LENGTH, length);
+        .header(header::CONTENT_LENGTH, length)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_DISPOSITION, "attachment");
     if status == StatusCode::PARTIAL_CONTENT {
         builder = builder.header(
             header::CONTENT_RANGE,
@@ -441,17 +646,12 @@ async fn get_file(target: &Path, _headers: &HeaderMap, head: bool, max_size: u64
     if head {
         return builder.body(Body::empty()).unwrap();
     }
-    match tokio::fs::File::open(target).await {
-        Ok(mut file) => {
-            if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-                return response(StatusCode::RANGE_NOT_SATISFIABLE, "invalid range", []);
-            }
-            builder
-                .body(Body::from_stream(ReaderStream::new(file.take(length))))
-                .unwrap()
-        }
-        Err(_) => response(StatusCode::NOT_FOUND, "not found", []),
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return response(StatusCode::RANGE_NOT_SATISFIABLE, "invalid range", []);
     }
+    builder
+        .body(Body::from_stream(ReaderStream::new(file.take(length))))
+        .unwrap()
 }
 
 fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
@@ -469,27 +669,59 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
     (start <= end && start < size).then_some((start, end - start + 1))
 }
 
-async fn put_file(target: &Path, request: Request, max_size: u64) -> Response {
-    if let Some(parent) = target.parent() {
-        if tokio::fs::create_dir_all(parent).await.is_err() {
-            return response(StatusCode::CONFLICT, "parent directory unavailable", []);
+async fn put_file(
+    root: &Path,
+    relative: &Path,
+    request: Request,
+    max_size: u64,
+    idle_timeout: Duration,
+) -> Response {
+    let (parent, name) = match split_parent_and_name(relative) {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let parent_fd = match open_dir_confined(root, parent, true) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    if let Ok(stat) = lstat_at(&parent_fd, &name) {
+        if is_symlink_stat(&stat) {
+            return response(StatusCode::FORBIDDEN, "symbolic links are not allowed", []);
         }
     }
-    let temporary = target.with_extension(format!("portal-upload-{}", rand::random::<u64>()));
-    let mut file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .await
-    {
-        Ok(value) => value,
-        Err(_) => return response(StatusCode::FORBIDDEN, "cannot create file", []),
+    let temp_name = match CString::new(format!(".portal-upload-{}", rand::random::<u64>())) {
+        Ok(name) => name,
+        Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "cannot create file", []),
+    };
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            temp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if fd < 0 {
+        return response(StatusCode::FORBIDDEN, "cannot create file", []);
+    }
+    let std_file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut guard = TempFileGuard {
+        dir_fd: parent_fd,
+        name: temp_name,
+        active: true,
     };
     let result = async {
         let mut size = 0u64;
         let mut stream = http_body_util::BodyExt::into_data_stream(request.into_body());
         use futures_util::StreamExt;
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let next = tokio::time::timeout(idle_timeout, stream.next())
+                .await
+                .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "upload timed out"))?;
+            let Some(chunk) = next else {
+                break;
+            };
             let chunk: Bytes = chunk.map_err(|_| (StatusCode::BAD_REQUEST, "upload failed"))?;
             size = size.saturating_add(chunk.len() as u64);
             if size > max_size || file.write_all(&chunk).await.is_err() {
@@ -498,60 +730,129 @@ async fn put_file(target: &Path, request: Request, max_size: u64) -> Response {
         }
         let commit_error = (StatusCode::INSUFFICIENT_STORAGE, "cannot commit upload");
         file.sync_all().await.map_err(|_| commit_error)?;
-        tokio::fs::rename(&temporary, target)
-            .await
-            .map_err(|_| commit_error)
+        drop(file);
+        let renamed = unsafe {
+            libc::renameat(
+                guard.dir_fd.as_raw_fd(),
+                guard.name.as_ptr(),
+                guard.dir_fd.as_raw_fd(),
+                name.as_ptr(),
+            )
+        };
+        if renamed < 0 {
+            return Err(commit_error);
+        }
+        guard.disarm();
+        Ok(())
     }
     .await;
     if let Err((status, message)) = result {
-        drop(file);
-        let _ = tokio::fs::remove_file(&temporary).await;
         return response(status, message, []);
     }
     response(StatusCode::CREATED, "", [])
 }
 
-async fn create_dir(target: &Path) -> Response {
-    if tokio::fs::create_dir(target).await.is_err() {
-        return response(StatusCode::CONFLICT, "cannot create directory", []);
+async fn create_dir(root: &Path, relative: &Path) -> Response {
+    let (parent, name) = match split_parent_and_name(relative) {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let parent_fd = match open_dir_confined(root, parent, false) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    let result = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o755) };
+    if result < 0 {
+        response(StatusCode::CONFLICT, "cannot create directory", [])
+    } else {
+        response(StatusCode::CREATED, "", [])
     }
-    response(StatusCode::CREATED, "", [])
 }
 
-async fn delete_entry(target: &Path) -> Response {
-    let result = match tokio::fs::metadata(target).await {
-        Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir(target).await,
-        Ok(_) => tokio::fs::remove_file(target).await,
+async fn delete_entry(root: &Path, relative: &Path) -> Response {
+    let (parent, name) = match split_parent_and_name(relative) {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let parent_fd = match open_dir_confined(root, parent, false) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    let stat = match lstat_at(&parent_fd, &name) {
+        Ok(stat) if is_symlink_stat(&stat) => {
+            return response(StatusCode::FORBIDDEN, "symbolic links are not allowed", []);
+        }
+        Ok(stat) => stat,
         Err(_) => return response(StatusCode::NOT_FOUND, "not found", []),
     };
-    if result.is_err() {
+    let flags = if is_dir_stat(&stat) {
+        libc::AT_REMOVEDIR
+    } else {
+        0
+    };
+    let result = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), name.as_ptr(), flags) };
+    if result < 0 {
         response(StatusCode::CONFLICT, "directory must be empty", [])
     } else {
         response(StatusCode::NO_CONTENT, "", [])
     }
 }
 
-async fn move_entry(target: &Path, headers: &HeaderMap, root: &Path) -> Response {
-    let destination = match headers
-        .get("destination")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once("//").map(|(_, p)| p).or(Some(v)))
-    {
-        Some(value) => value
-            .split_once('/')
-            .map(|(_, p)| format!("/{p}"))
-            .unwrap_or_else(|| value.to_owned()),
+async fn move_entry(root: &Path, source_relative: &Path, headers: &HeaderMap) -> Response {
+    let (src_parent, src_name) = match split_parent_and_name(source_relative) {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let destination = match headers.get("destination").and_then(|v| v.to_str().ok()) {
+        Some(value) => {
+            if let Some((_, after_scheme)) = value.split_once("://") {
+                after_scheme
+                    .split_once('/')
+                    .map(|(_, path)| format!("/{path}"))
+                    .unwrap_or_else(|| "/".to_owned())
+            } else {
+                value.to_owned()
+            }
+        }
         None => return response(StatusCode::BAD_REQUEST, "destination is required", []),
     };
-    let relative = match request_path(&destination) {
+    let dst_relative = match request_path(&destination) {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let destination = match safe_path(root, &relative) {
-        Ok(value) => value,
-        Err(response) => return response,
+    let (dst_parent, dst_name) = match split_parent_and_name(&dst_relative) {
+        Ok(parts) => parts,
+        Err(err) => return err,
     };
-    if tokio::fs::rename(target, destination).await.is_err() {
+    let src_parent_fd = match open_dir_confined(root, src_parent, false) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    let dst_parent_fd = match open_dir_confined(root, dst_parent, false) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    match lstat_at(&src_parent_fd, &src_name) {
+        Ok(stat) if is_symlink_stat(&stat) => {
+            return response(StatusCode::FORBIDDEN, "symbolic links are not allowed", []);
+        }
+        Ok(_) => {}
+        Err(_) => return response(StatusCode::NOT_FOUND, "not found", []),
+    }
+    if let Ok(stat) = lstat_at(&dst_parent_fd, &dst_name) {
+        if is_symlink_stat(&stat) {
+            return response(StatusCode::FORBIDDEN, "symbolic links are not allowed", []);
+        }
+    }
+    let result = unsafe {
+        libc::renameat(
+            src_parent_fd.as_raw_fd(),
+            src_name.as_ptr(),
+            dst_parent_fd.as_raw_fd(),
+            dst_name.as_ptr(),
+        )
+    };
+    if result < 0 {
         response(StatusCode::CONFLICT, "cannot move entry", [])
     } else {
         response(StatusCode::CREATED, "", [])
@@ -645,7 +946,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown, receiver) = watch::channel(false);
-        let server = tokio::spawn(serve_listener(listener, files.config.subscribe(), receiver));
+        let server = tokio::spawn(serve_listener(
+            listener,
+            WebDavState {
+                config: files.config.subscribe(),
+                connections: Arc::new(Semaphore::new(4)),
+            },
+            receiver,
+        ));
         let download = || async {
             let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
             connection

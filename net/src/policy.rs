@@ -80,7 +80,7 @@ pub use crate::validate::validate_service_ports;
 
 pub fn coordinator_time(map: &NetworkMap, received_at: Instant) -> Result<u64, String> {
     let elapsed = received_at.elapsed().as_secs();
-    Ok(unix_now()?.max(map.generated_at.saturating_add(elapsed)))
+    Ok(map.generated_at.saturating_add(elapsed))
 }
 
 pub fn compile(
@@ -218,6 +218,12 @@ pub fn compile_with_service_ports(
                 }
             }
         }
+        if let Some(exit) = &peer.exit {
+            validate::validate_exit_dns(&exit.dns).map_err(str::to_owned)?;
+            if exit.expires_at > map.generated_at.saturating_add(SERVICE_TTL_SECONDS) {
+                return Err("invalid exit advertisement expiry".into());
+            }
+        }
         rules.peers.insert(
             key,
             PeerAccess {
@@ -327,6 +333,7 @@ mod tests {
             ipv6: "fd00::1".parse().unwrap(),
             endpoints: vec!["192.0.2.1:51820".parse().unwrap()],
             created_at: 1,
+            online: true,
         };
         let mut remote = own.clone();
         remote.id = "b".into();
@@ -357,10 +364,12 @@ mod tests {
                 revision: 2,
                 permissions: Permissions::from([(key(8), ports.clone())]),
             },
+            desired_policy: None,
             peers: vec![Peer {
                 device: remote,
                 online: true,
                 services: None,
+                exit: None,
                 policy_revision: 3,
                 incoming: ports,
                 outgoing: PeerPermissions::default(),
@@ -631,5 +640,29 @@ mod tests {
         signal.permissions.tcp.pop();
         signal.peer.ipv4 = "10.77.0.3".parse().unwrap();
         assert!(validate_signal(&signal, &map, &map.policy.permissions, true).is_err());
+    }
+
+    #[test]
+    fn exit_advertisement_validates_dns_and_ttl() {
+        let mut map = map();
+        let own = public_key(&map.device.public_key).unwrap();
+        map.peers[0].exit = Some(ExitAdvertisement {
+            ipv4: true,
+            ipv6: false,
+            dns: vec!["1.1.1.1".parse().unwrap(), "9.9.9.9".parse().unwrap()],
+            expires_at: map.generated_at + SERVICE_TTL_SECONDS,
+        });
+        assert!(compile(&map, &map.policy.permissions, own, None).is_ok());
+
+        // Loopback or link-local DNS must be rejected.
+        map.peers[0].exit.as_mut().unwrap().dns = vec!["127.0.0.1".parse().unwrap()];
+        assert!(compile(&map, &map.policy.permissions, own, None).is_err());
+        map.peers[0].exit.as_mut().unwrap().dns = vec!["169.254.169.254".parse().unwrap()];
+        assert!(compile(&map, &map.policy.permissions, own, None).is_err());
+
+        // Excessive expiry beyond SERVICE_TTL_SECONDS must be rejected.
+        map.peers[0].exit.as_mut().unwrap().dns = vec!["1.1.1.1".parse().unwrap()];
+        map.peers[0].exit.as_mut().unwrap().expires_at = map.generated_at + SERVICE_TTL_SECONDS + 1;
+        assert!(compile(&map, &map.policy.permissions, own, None).is_err());
     }
 }

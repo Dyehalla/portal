@@ -62,7 +62,8 @@ impl Error {
 }
 
 impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+    fn from(error: rusqlite::Error) -> Self {
+        eprintln!("portal-coordinator: sqlite error: {error}");
         // Do not expose SQL parameters, credentials or database internals over HTTP.
         Self::internal()
     }

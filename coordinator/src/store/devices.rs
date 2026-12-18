@@ -19,6 +19,7 @@ pub(super) fn device(row: &Row<'_>) -> rusqlite::Result<Device> {
         ipv6: ipv6.parse().map_err(|e| parse_error(5, Box::new(e)))?,
         endpoints: serde_json::from_str(&endpoints).map_err(|e| parse_error(6, Box::new(e)))?,
         created_at: counter(row, 7)?,
+        online: false,
     })
 }
 
@@ -69,6 +70,14 @@ impl Store {
                     access_token: token.clone(),
                 });
             }
+            let revoked_token: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE token_hash=?)",
+                [parsed.hash.as_slice()],
+                |r| r.get(0),
+            )?;
+            if revoked_token {
+                return Err(Error::unauthorized());
+            }
         }
         let total: i64 = tx.query_row("SELECT COUNT(*) FROM devices", [], |r| r.get(0))?;
         let owned: i64 = tx.query_row(
@@ -109,6 +118,7 @@ impl Store {
             ipv6,
             endpoints,
             created_at: timestamp as u64,
+            online: false,
         };
         let (access_token, hash) = match token {
             Some(token) => {
@@ -133,13 +143,19 @@ impl Store {
         authenticated_device(&self.connection, credential)
     }
 
-    pub fn devices(&self, credential: Credential) -> Result<Vec<Device>> {
+    pub fn devices(&self, credential: Credential, lease_seconds: u64) -> Result<Vec<Device>> {
         authenticated_user(&self.connection, credential)?;
+        let timestamp = now() as u64;
         let mut query = self.connection.prepare(&format!(
-            "SELECT {DEVICE_COLUMNS} FROM devices WHERE revoked=0 ORDER BY id"
+            "SELECT {DEVICE_COLUMNS},last_seen FROM devices WHERE revoked=0 ORDER BY id"
         ))?;
         Ok(query
-            .query_map([], device)?
+            .query_map([], |row| {
+                let mut item = device(row)?;
+                let last_seen = counter(row, 8)?;
+                item.online = is_online(last_seen, timestamp, lease_seconds);
+                Ok(item)
+            })?
             .collect::<rusqlite::Result<_>>()?)
     }
 

@@ -22,7 +22,7 @@ impl Default for FileServiceConfig {
             root_dir: Self::DEFAULT_ROOT_DIR.into(),
             user: "portal-files".into(),
             read_only: true,
-            max_connections: 4,
+            max_connections: 16,
             idle_timeout_seconds: 900,
             max_file_size: 10 * 1024 * 1024 * 1024,
         }

@@ -27,7 +27,23 @@ impl Server {
         let mut buffer = [0u8; MAX_REQUEST + 1];
         let mut limits = Limits::new();
         loop {
-            let (length, source) = self.socket.recv_from(&mut buffer).await?;
+            let (length, source) = match self.socket.recv_from(&mut buffer).await {
+                Ok(packet) => packet,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(
+                            libc::ECONNREFUSED
+                                | libc::EMSGSIZE
+                                | libc::EHOSTUNREACH
+                                | libc::ENETUNREACH
+                        )
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if source.port() == 0 || !limits.allow(source.ip(), Instant::now()) {
                 continue;
             }
@@ -70,12 +86,12 @@ impl Limits {
         {
             return false;
         }
-        self.total += 1;
         let count = self.sources.entry(source).or_default();
         if *count >= 32 {
             return false;
         }
         *count += 1;
+        self.total += 1;
         true
     }
 }

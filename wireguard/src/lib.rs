@@ -13,7 +13,7 @@ pub use relay_protocol::{Session as RelaySession, TUN_MTU as RELAY_TUN_MTU};
 mod platform;
 mod runtime;
 
-pub use access::{AccessControl, AccessRules, PeerAccess};
+pub use access::{AccessControl, AccessRules, PeerAccess, TransitRole};
 pub use device::{
     AllowedIp, AllowedIpParseError, Device, DeviceConfig, DeviceError, DeviceStats, PeerConfig,
     PeerKey, PeerStats,

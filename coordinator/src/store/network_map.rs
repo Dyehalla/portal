@@ -1,36 +1,51 @@
 use super::*;
 
-const PRESENCE_TIMEOUT_SECONDS: u64 = 90;
-
 impl Store {
     pub fn publish_services(&mut self, credential: Credential, ports: ServicePorts) -> Result<()> {
         portal_net::validate::validate_service_ports(&ports).map_err(Error::bad_request)?;
         let own = authenticated_device(&self.connection, credential)?;
-        let timestamp = now() as u64;
+        let now_instant = std::time::Instant::now();
         // Live state belongs to this coordinator process and is never restored from disk.
         self.services
-            .retain(|_, report| report.expires_at > timestamp);
+            .retain(|_, (expires, _)| *expires > now_instant);
         let previous = self.services.get(&own.id);
-        if previous.map(|report| &report.ports) != (!ports.is_empty()).then_some(&ports) {
+        if previous.map(|(_, report)| report) != (!ports.is_empty()).then_some(&ports) {
             bump(&self.connection)?;
         }
+        let expires = now_instant + Duration::from_secs(SERVICE_TTL_SECONDS);
         if let Some(relay) = &self.relay {
-            relay.lock().advertise(
-                own.public_key.clone(),
-                ports.clone(),
-                std::time::Instant::now() + Duration::from_secs(SERVICE_TTL_SECONDS),
-            );
+            relay
+                .lock()
+                .advertise(own.public_key.clone(), ports.clone(), expires);
         }
         if ports.is_empty() {
             self.services.remove(&own.id);
         } else {
-            self.services.insert(
-                own.id,
-                ServiceAdvertisement {
-                    ports,
-                    expires_at: timestamp + SERVICE_TTL_SECONDS,
-                },
-            );
+            self.services.insert(own.id, (expires, ports));
+        }
+        Ok(())
+    }
+
+    pub fn publish_exit(&mut self, credential: Credential, exit: PublishExit) -> Result<()> {
+        portal_net::validate::validate_exit_dns(&exit.dns).map_err(Error::bad_request)?;
+        let own = authenticated_device(&self.connection, credential)?;
+        let now_instant = std::time::Instant::now();
+        self.exits.retain(|_, (expires, _)| *expires > now_instant);
+        let enabled = exit.is_enabled();
+        let previous = self.exits.get(&own.id);
+        if previous.map(|(_, report)| report) != enabled.then_some(&exit) {
+            bump(&self.connection)?;
+        }
+        let expires = now_instant + Duration::from_secs(SERVICE_TTL_SECONDS);
+        if let Some(relay) = &self.relay {
+            relay
+                .lock()
+                .advertise_exit(own.public_key.clone(), enabled, expires);
+        }
+        if !enabled {
+            self.exits.remove(&own.id);
+        } else {
+            self.exits.insert(own.id, (expires, exit));
         }
         Ok(())
     }
@@ -41,7 +56,7 @@ impl Store {
         lease_seconds: u64,
     ) -> Result<(NetworkMap, std::time::Instant)> {
         let tx = self.connection.transaction()?;
-        let own = authenticated_device(&tx, credential)?;
+        let mut own = authenticated_device(&tx, credential)?;
         let timestamp = now() as u64;
         tx.execute(
             "UPDATE devices SET last_seen=? WHERE id=?",
@@ -50,50 +65,42 @@ impl Store {
                 &own.id
             ],
         )?;
+        own.online = true;
         let owner = tx.query_row(
             &format!("SELECT {USER_COLUMNS} FROM users WHERE id=?"),
             [&own.owner_user_id],
             user,
         )?;
         let own_policy = policy(&tx, &own.id)?;
+        let desired_policy = super::policy::desired(&tx, &own.id)?;
+        let now_instant = std::time::Instant::now();
         let mut peers = Vec::new();
         {
             let mut query = tx.prepare(&format!(
-                "SELECT {DEVICE_COLUMNS} FROM devices WHERE id!=? AND revoked=0 ORDER BY id"
+                "SELECT {DEVICE_COLUMNS},policy_revision,permissions,last_seen FROM devices WHERE id!=? AND revoked=0 ORDER BY id"
             ))?;
-            for candidate in query.query_map([&own.id], device)? {
-                let candidate = candidate?;
-                let candidate_policy = policy(&tx, &candidate.id)?;
+            let rows = query.query_map([&own.id], |row| {
+                let candidate = device(row)?;
+                let policy_revision = counter(row, 8)?;
+                let permissions_json: String = row.get(9)?;
+                let last_seen = counter(row, 10)?;
+                Ok((candidate, policy_revision, permissions_json, last_seen))
+            })?;
+            for entry in rows {
+                let (candidate, policy_revision, permissions_json, last_seen) = entry?;
+                let candidate_permissions: Permissions =
+                    serde_json::from_str(&permissions_json).map_err(|_| Error::internal())?;
                 let incoming = own_policy
                     .permissions
                     .get(&candidate.public_key)
                     .cloned()
                     .unwrap_or_default();
-                let outgoing = candidate_policy
-                    .permissions
+                let outgoing = candidate_permissions
                     .get(&own.public_key)
                     .cloned()
                     .unwrap_or_default();
-                let last_seen: u64 = tx.query_row(
-                    "SELECT last_seen FROM devices WHERE id=?",
-                    [&candidate.id],
-                    |row| counter(row, 0),
-                )?;
                 if !incoming.is_empty() || !outgoing.is_empty() {
-                    peers.push(Peer {
-                        services: self
-                            .services
-                            .get(&candidate.id)
-                            .filter(|report| report.expires_at > timestamp)
-                            .cloned(),
-                        device: candidate,
-                        online: last_seen > 0
-                            && timestamp.saturating_sub(last_seen)
-                                <= PRESENCE_TIMEOUT_SECONDS.min(lease_seconds),
-                        policy_revision: candidate_policy.revision,
-                        incoming,
-                        outgoing,
-                    });
+                    peers.push((candidate, policy_revision, last_seen, incoming, outgoing));
                 }
             }
         }
@@ -103,6 +110,43 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?, counter(r, 2)?)),
         )?;
         let generated_at = now() as u64;
+        let peers = peers
+            .into_iter()
+            .map(|(candidate, policy_revision, last_seen, incoming, outgoing)| {
+                let services = self
+                    .services
+                    .get(&candidate.id)
+                    .and_then(|(expires, ports)| {
+                        let remaining = expires.checked_duration_since(now_instant)?.as_secs();
+                        (remaining > 0).then(|| ServiceAdvertisement {
+                            ports: ports.clone(),
+                            expires_at: generated_at
+                                + remaining.min(SERVICE_TTL_SECONDS),
+                        })
+                    });
+                let exit = self.exits.get(&candidate.id).and_then(|(expires, report)| {
+                    let remaining = expires.checked_duration_since(now_instant)?.as_secs();
+                    (remaining > 0 && report.is_enabled()).then(|| ExitAdvertisement {
+                        ipv4: report.ipv4,
+                        ipv6: report.ipv6,
+                        dns: report.dns.clone(),
+                        expires_at: generated_at + remaining.min(SERVICE_TTL_SECONDS),
+                    })
+                });
+                let online = is_online(last_seen, timestamp, lease_seconds);
+                let mut candidate = candidate;
+                candidate.online = online;
+                Peer {
+                    services,
+                    exit,
+                    device: candidate,
+                    online,
+                    policy_revision,
+                    incoming,
+                    outgoing,
+                }
+            })
+            .collect();
         tx.commit()?;
         Ok((
             NetworkMap {
@@ -117,6 +161,7 @@ impl Store {
                 user: owner,
                 device: own,
                 policy: own_policy,
+                desired_policy,
                 peers,
             },
             std::time::Instant::now() + Duration::from_secs(lease_seconds),

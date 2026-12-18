@@ -29,11 +29,19 @@ use validate::{endpoints, name, public_key};
 
 const USER_COLUMNS: &str = "id,name,is_admin,created_at";
 const DEVICE_COLUMNS: &str = "id,owner_user_id,name,public_key,ipv4,ipv6,endpoints,created_at";
+const PRESENCE_TIMEOUT_SECONDS: u64 = 90;
+
+fn is_online(last_seen: u64, timestamp: u64, lease_seconds: u64) -> bool {
+    last_seen > 0
+        && timestamp.saturating_sub(last_seen) <= PRESENCE_TIMEOUT_SECONDS.min(lease_seconds)
+}
 
 pub(crate) struct Store {
     connection: Connection,
     pub(crate) relay: Option<crate::relay::Shared>,
-    services: HashMap<String, ServiceAdvertisement>,
+    synced_relay_revision: Option<u64>,
+    services: HashMap<String, (std::time::Instant, ServicePorts)>,
+    exits: HashMap<String, (std::time::Instant, PublishExit)>,
     ipv4: Ipv4Net,
     ipv6: Ipv6Net,
     _directory_lock: File,
@@ -94,30 +102,29 @@ impl Store {
         Ok(Self {
             connection: db,
             relay: None,
+            synced_relay_revision: None,
             services: HashMap::new(),
+            exits: HashMap::new(),
             ipv4: config.ipv4_network,
             ipv6: config.ipv6_network,
             _directory_lock: directory_lock,
         })
     }
 
-    pub fn sync_relay(&self) {
+    pub fn sync_relay(&mut self) {
         let Some(relay) = &self.relay else {
             return;
         };
         let Ok(revision) = self.revision() else {
+            self.synced_relay_revision = None;
             relay.lock().update_policy(None);
             return;
         };
-        if relay
-            .lock()
-            .policy
-            .as_ref()
-            .is_some_and(|p| p.revision == revision)
-        {
+        if self.synced_relay_revision == Some(revision) {
             return;
         }
         let policy = self.relay_policy(revision);
+        self.synced_relay_revision = policy.as_ref().map(|p| p.revision);
         relay.lock().update_policy(policy);
     }
 

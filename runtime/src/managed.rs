@@ -1,9 +1,7 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use boringtun::x25519::{PublicKey, StaticSecret};
@@ -114,10 +112,13 @@ impl Prepared {
             return Err("device credentials do not match this coordinator or private key".into());
         }
         let local = read_policy(&config.policy_file)?;
-        let client = CoordinatorClient::new(
+        let fwmark = (unsafe { libc::geteuid() == 0 })
+            .then_some(crate::platform::linux::vpn_client::PORTAL_FWMARK);
+        let client = CoordinatorClient::new_with_fwmark(
             &config.url,
             credentials.access_token.clone(),
             config.ca_file.as_deref(),
+            fwmark,
         )?;
         let previous = match private_file::read(&config.map_file, 4 * 1024 * 1024) {
             Ok(bytes) => {
@@ -184,6 +185,13 @@ impl ManagedState {
         let now = policy::coordinator_time(&self.map, self.map_received_at).ok()?;
         (self.deadline > Instant::now() && report.expires_at > now).then_some(&report.ports)
     }
+
+    pub(crate) fn active_exit<'a>(&self, peer: &'a Peer) -> Option<&'a ExitAdvertisement> {
+        let report = peer.exit.as_ref()?;
+        let now = policy::coordinator_time(&self.map, self.map_received_at).ok()?;
+        (self.deadline > Instant::now() && report.expires_at > now && (report.ipv4 || report.ipv6))
+            .then_some(report)
+    }
 }
 
 pub(crate) struct Agent {
@@ -193,7 +201,8 @@ pub(crate) struct Agent {
     client: CoordinatorClient,
     changes: watch::Sender<u64>,
     _identity_lock: File,
-    owner_managed: AtomicBool,
+    inflight_connects:
+        tokio::sync::Mutex<HashMap<String, watch::Receiver<Option<Result<String, String>>>>>,
 }
 
 impl Agent {
@@ -210,7 +219,7 @@ impl Agent {
             client: prepared.client,
             changes,
             _identity_lock: prepared.identity_lock,
-            owner_managed: AtomicBool::new(false),
+            inflight_connects: tokio::sync::Mutex::new(HashMap::new()),
         });
         agent
             .runtime
@@ -225,6 +234,21 @@ impl Agent {
         Ok(agent)
     }
 
+    pub(crate) fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let agent = Arc::clone(&self);
+        tokio::spawn(async move {
+            let _ = agent.run().await;
+            self.access.block();
+            if let Ok(mut runtime) = self.runtime.lock()
+                && let Some(state) = &mut runtime.managed
+            {
+                state.connected = false;
+                state.deadline = Instant::now();
+            }
+            eprintln!("portal: network agent stopped; account management remains available");
+        })
+    }
+
     pub(crate) async fn run(self: Arc<Self>) -> Result<(), String> {
         let result = tokio::select! {
             result = self.maps() => result,
@@ -233,7 +257,7 @@ impl Agent {
             result = self.discovery() => result,
             result = self.relay_sessions() => result,
             result = self.publish_services() => result,
-            result = self.desired_policies() => result,
+            result = self.publish_exit() => result,
         };
         self.access.block();
         result
@@ -251,10 +275,33 @@ impl Agent {
         Ok((state.map.clone(), state.local.clone(), state.deadline))
     }
 
+    fn map_poll_wait(&self) -> u64 {
+        let Ok(runtime) = self.runtime.lock() else {
+            return 25;
+        };
+        let Some(state) = runtime.managed.as_ref() else {
+            return 25;
+        };
+        let now = policy::coordinator_time(&state.map, state.map_received_at)
+            .unwrap_or(state.map.generated_at);
+        state
+            .map
+            .peers
+            .iter()
+            .filter_map(|peer| peer.services.as_ref())
+            .filter(|services| services.expires_at > now)
+            .map(|services| services.expires_at - now)
+            .min()
+            .map(|remaining| remaining.saturating_sub(10).clamp(5, 25))
+            .unwrap_or(25)
+    }
+
     async fn publish_services(&self) -> Result<(), String> {
+        let mut changes = self.changes.subscribe();
         let mut published = None;
         let mut next_heartbeat = Instant::now();
         loop {
+            changes.borrow_and_update();
             let running = self
                 .runtime
                 .lock()
@@ -280,7 +327,52 @@ impl Agent {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+
+    pub(crate) fn notify_changes(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    async fn publish_exit(&self) -> Result<(), String> {
+        let mut changes = self.changes.subscribe();
+        let mut published = None;
+        let mut next_heartbeat = Instant::now();
+        loop {
+            changes.borrow_and_update();
+            let current = self
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state unavailable")?
+                .exit_advertisement();
+            if published.as_ref() != Some(&current)
+                || (current.is_enabled() && Instant::now() >= next_heartbeat)
+            {
+                match self.client.publish_exit(&current).await {
+                    Ok(()) => {
+                        published = Some(current);
+                        next_heartbeat = Instant::now() + Duration::from_secs(10);
+                    }
+                    Err(ClientError::Http(404)) => {
+                        // Older coordinators without exit endpoint.
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        published = None;
+                        self.transient(&error)?;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
         }
     }
 
@@ -340,7 +432,34 @@ impl Agent {
         loop {
             changes.borrow_and_update();
             let (map, local, deadline) = self.snapshot()?;
-            if local != map.policy.permissions && !self.owner_managed.load(Ordering::Acquire) {
+            if let Some(desired) = map.desired_policy.clone() {
+                let permissions = policy::normalize_permissions(desired.permissions)?;
+                self.runtime
+                    .lock()
+                    .map_err(|_| "runtime state unavailable")?
+                    .apply_local_policy(
+                        permissions,
+                        &self.config.map_file,
+                        Some(&self.config.policy_file),
+                    )?;
+                if desired.applied_revision != desired.revision {
+                    match self.client.acknowledge_policy(desired.revision).await {
+                        Ok(_) | Err(ClientError::Http(409)) => {
+                            if let Err(e) = self.refresh().await {
+                                resync = true;
+                                eprintln!("portal: {e}");
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            self.transient(&e)?;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            resync = !matches!(e, ClientError::Http(_));
+                        }
+                    }
+                }
+            } else if local != map.policy.permissions {
                 match self
                     .client
                     .publish_policy(&PublishPolicy {
@@ -369,13 +488,18 @@ impl Agent {
                 }
             }
             let started = Instant::now();
+            let wait_seconds = self.map_poll_wait();
             let result = tokio::select! {
                 _ = changes.changed() => continue,
-                result = self.client.network_map((!resync && deadline > Instant::now()).then_some(&map)) => result,
+                result = self.client.network_map_with_wait(
+                    (!resync && deadline > Instant::now()).then_some(&map),
+                    wait_seconds,
+                ) => result,
             };
             match result {
                 Ok(map) => {
                     self.apply(map, started).await?;
+                    self.changes.send_modify(|v| *v = v.wrapping_add(1));
                     resync = false;
                 }
                 Err(e) => {
@@ -387,42 +511,17 @@ impl Agent {
         }
     }
 
-    async fn desired_policies(&self) -> Result<(), String> {
-        loop {
-            match self.client.desired_policy().await {
-                Ok(Some(desired)) => {
-                    self.owner_managed.store(true, Ordering::Release);
-                    let permissions = policy::normalize_permissions(desired.permissions)?;
-                    self.runtime
-                        .lock()
-                        .map_err(|_| "runtime state unavailable")?
-                        .apply_local_policy(
-                            permissions,
-                            &self.config.map_file,
-                            Some(&self.config.policy_file),
-                        )?;
-                    if desired.applied_revision != desired.revision {
-                        match self.client.acknowledge_policy(desired.revision).await {
-                            Ok(_) => {
-                                self.changes.send_modify(|v| *v = v.wrapping_add(1));
-                                let _ = self.refresh().await;
-                            }
-                            Err(ClientError::Http(409)) => {}
-                            Err(e) => self.transient(&e)?,
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => self.transient(&e)?,
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-
     async fn policies(&self) -> Result<(), String> {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if self.owner_managed.load(Ordering::Acquire) {
+            let owner_managed = self
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state unavailable")?
+                .managed
+                .as_ref()
+                .is_some_and(|state| state.map.desired_policy.is_some());
+            if owner_managed {
                 continue;
             }
             let local = read_policy(&self.config.policy_file)?;
@@ -430,7 +529,10 @@ impl Agent {
                 .runtime
                 .lock()
                 .map_err(|_| "runtime state unavailable")?;
-            if !self.owner_managed.load(Ordering::Acquire)
+            if runtime
+                .managed
+                .as_ref()
+                .is_none_or(|state| state.map.desired_policy.is_none())
                 && runtime.apply_local_policy(local, &self.config.map_file, None)?
             {
                 self.changes.send_modify(|v| *v = v.wrapping_add(1));
@@ -439,7 +541,9 @@ impl Agent {
     }
 
     async fn relay_sessions(&self) -> Result<(), String> {
+        let mut changes = self.changes.subscribe();
         loop {
+            changes.borrow_and_update();
             let wants = {
                 let runtime = self
                     .runtime
@@ -493,7 +597,10 @@ impl Agent {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
         }
     }
 
@@ -657,7 +764,35 @@ impl Agent {
         runtime.start_managed_probe(key, candidates)
     }
 
-    pub(crate) async fn connect(&self, peer_device_id: String) -> Result<String, String> {
+    pub(crate) async fn connect(self: &Arc<Self>, peer_device_id: String) -> Result<String, String> {
+        let mut rx = {
+            let mut inflight = self.inflight_connects.lock().await;
+            if let Some(existing) = inflight.get(&peer_device_id) {
+                existing.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                inflight.insert(peer_device_id.clone(), rx.clone());
+                let agent = Arc::clone(self);
+                let target_id = peer_device_id.clone();
+                tokio::spawn(async move {
+                    let result = agent.connect_once(target_id.clone()).await;
+                    let _ = tx.send(Some(result));
+                    agent.inflight_connects.lock().await.remove(&target_id);
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return result;
+            }
+            if rx.changed().await.is_err() {
+                return Err("P2P connection attempt was cancelled".into());
+            }
+        }
+    }
+
+    async fn connect_once(&self, peer_device_id: String) -> Result<String, String> {
         let (map, _, _) = self.snapshot()?;
         let relay = map.supported_relay().is_some();
         let timeout = Duration::from_secs(if relay { 45 } else { 28 });
@@ -715,12 +850,15 @@ impl Agent {
                     return Err("peer access revoked".into());
                 }
                 let path = runtime.managed_path(&key)?;
-                if matches!(path.state, "direct" | "relayed") {
+                if path.is_connected() {
+                    let endpoint = path
+                        .endpoint()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "-".into());
                     return Ok(format!(
-                        "peer={} signaling=accepted path={} endpoint={}",
+                        "peer={} signaling=accepted path={} endpoint={endpoint}",
                         signal.peer.id,
-                        path.state,
-                        path.endpoint.expect("verified endpoint")
+                        path.as_str()
                     ));
                 }
             }
@@ -744,7 +882,11 @@ fn local_candidates(listen: std::net::SocketAddr, map: &NetworkMap) -> Vec<std::
     if !listen.ip().is_unspecified() {
         return vec![listen];
     }
-    let Ok(output) = std::process::Command::new("ip")
+    let ip_bin = ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .unwrap_or("/usr/sbin/ip");
+    let Ok(output) = std::process::Command::new(ip_bin)
         .args(["-j", "address", "show", "up"])
         .output()
     else {

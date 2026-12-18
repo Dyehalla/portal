@@ -418,16 +418,7 @@ impl Account {
             .prepare_web_network(&prepared.map)?;
         let agent = Agent::attach(prepared, runtime.clone(), access)?;
         self.agent = Some(agent.clone());
-        let failed_runtime = runtime.clone();
-        self.task = Some(tokio::spawn(async move {
-            let _ = agent.run().await;
-            if let Ok(mut runtime) = failed_runtime.lock() {
-                if let Some(state) = &mut runtime.managed {
-                    state.connected = false;
-                    state.deadline = std::time::Instant::now();
-                }
-            }
-        }));
+        self.task = Some(agent.spawn());
         Ok(())
     }
 }

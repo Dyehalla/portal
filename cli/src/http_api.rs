@@ -1,12 +1,13 @@
-use std::fs;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portal_runtime::management::CommandResponse;
 use zeroize::{Zeroize, Zeroizing};
 
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOKEN_FILE_BYTES: u64 = 1024;
 
 /// Send one management command to the loopback HTTP API with its bearer-token file.
 pub(crate) fn send(
@@ -65,13 +66,12 @@ fn exchange(
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|error| error.to_string())?;
-    if body.is_some() {
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|error| format!("could not configure API connection: {error}"))?;
-    }
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| format!("could not configure API connection: {error}"))?;
+    let deadline = Instant::now() + timeout;
     let headers = Zeroizing::new(format!(
-        "{request} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\n{content}Connection: close\r\n\r\n",
+        "{request} HTTP/1.0\r\nHost: {address}\r\nAuthorization: Bearer {}\r\n{content}Connection: close\r\n\r\n",
         token.as_str(),
     ));
     stream
@@ -80,12 +80,23 @@ fn exchange(
         .and_then(|()| stream.flush())
         .map_err(|error| format!("could not send API request: {error}"))?;
     let mut response = Vec::new();
-    stream
-        .take((MAX_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut response)
-        .map_err(|error| format!("could not read API response: {error}"))?;
-    if response.len() > MAX_RESPONSE_BYTES {
-        return Err("API response is too large".into());
+    let mut chunk = [0u8; 8192];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("timed out reading API response".into());
+        };
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if response.len().saturating_add(read) > MAX_RESPONSE_BYTES {
+                    return Err("API response is too large".into());
+                }
+                response.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("could not read API response: {error}")),
+        }
     }
     let header_end = response
         .windows(4)
@@ -137,7 +148,7 @@ fn parse_address(address: &str) -> Result<SocketAddr, String> {
 }
 
 fn read_token(token_file: &str) -> Result<Zeroizing<String>, String> {
-    let token_bytes = Zeroizing::new(fs::read(token_file).map_err(|error| match error.kind() {
+    let map_open_err = |error: std::io::Error| match error.kind() {
         std::io::ErrorKind::NotFound => format!(
             "API token file {token_file} was not found. Use `sudo portal web` to start the default agent, or --token-file PATH matching a running agent's api_token_file. Its startup output also contains a login link."
         ),
@@ -145,7 +156,22 @@ fn read_token(token_file: &str) -> Result<Zeroizing<String>, String> {
             "Cannot read API token file {token_file}. Run `sudo portal web` or use --token-file PATH for this agent."
         ),
         _ => format!("could not read API token file {token_file}: {error}"),
-    })?);
+    };
+    let file = File::open(token_file).map_err(map_open_err)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not inspect API token file {token_file}: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("API token file {token_file} must be a regular file"));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("could not read API token file {token_file}: {error}"))?;
+    let token_bytes = Zeroizing::new(raw);
+    if token_bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return Err(format!("API token file {token_file} is too large"));
+    }
     let valid_token = std::str::from_utf8(&token_bytes)
         .ok()
         .map(str::trim)

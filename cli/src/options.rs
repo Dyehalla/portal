@@ -75,8 +75,23 @@ where
 
 // Read a 32-byte raw or 64-character hexadecimal key, clearing the file buffer afterward.
 pub(crate) fn read_key_file(path: &Path) -> Result<[u8; 32], String> {
-    let mut bytes = fs::read(path)
+    use std::io::Read;
+    let file = fs::File::open(path)
         .map_err(|error| format!("could not read key file {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not inspect key file {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("key file {} must be a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(1025)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read key file {}: {error}", path.display()))?;
+    if bytes.len() > 1024 {
+        bytes.zeroize();
+        return Err(format!("key file {} is too large", path.display()));
+    }
     if bytes.len() == 32 {
         let key = bytes.as_slice().try_into().expect("length checked");
         bytes.zeroize();

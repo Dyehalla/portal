@@ -15,6 +15,8 @@ use portal::PeerKey;
 use super::HostPlatform;
 
 pub(crate) mod api_token;
+pub(crate) mod exit_gateway;
+pub(crate) mod vpn_client;
 
 pub(crate) struct LinuxPlatform;
 
@@ -296,4 +298,130 @@ fn command_failure(name: &str, output: &Output) -> String {
     } else {
         format!("`{name}` failed: {stderr}")
     }
+}
+
+/// Best-effort open `url` in the user's desktop browser when an interactive GUI session exists.
+/// Drops privileges back to `SUDO_USER` when invoked under `sudo`.
+pub fn open_browser(url: &str) {
+    if matches!(
+        std::env::var("PORTAL_NO_BROWSER").ok().as_deref(),
+        Some(v) if !v.is_empty() && v != "0"
+    ) {
+        return;
+    }
+    let Some(xdg_open) = ["/usr/bin/xdg-open", "/bin/xdg-open"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+    else {
+        return;
+    };
+
+    let euid = unsafe { libc::geteuid() };
+    let mut cmd = Command::new(xdg_open);
+    cmd.arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    if euid == 0 {
+        let Ok(sudo_user) = std::env::var("SUDO_USER") else {
+            return;
+        };
+        if sudo_user.is_empty() || sudo_user == "root" {
+            return;
+        }
+        let Some((uid, gid, home)) = lookup_passwd_user(&sudo_user) else {
+            return;
+        };
+        if uid == 0 {
+            return;
+        }
+        let runtime_dir = format!("/run/user/{uid}");
+        let mut has_gui = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("DISPLAY").is_some();
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() && Path::new(&runtime_dir).is_dir() {
+            cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+        }
+        let bus = format!("{runtime_dir}/bus");
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && Path::new(&bus).exists() {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus}"));
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && let Some(wayland) = detect_wayland_socket(&runtime_dir)
+        {
+            cmd.env("WAYLAND_DISPLAY", wayland);
+            has_gui = true;
+        }
+        if std::env::var_os("DISPLAY").is_none() && Path::new("/tmp/.X11-unix/X0").exists() {
+            cmd.env("DISPLAY", ":0");
+            has_gui = true;
+        }
+        if !has_gui {
+            return;
+        }
+        cmd.env("HOME", &home)
+            .env("USER", &sudo_user)
+            .env("LOGNAME", &sudo_user);
+
+        let user_c = std::ffi::CString::new(sudo_user).ok();
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = libc::setsid();
+                if let Some(ref cname) = user_c {
+                    let _ = libc::initgroups(cname.as_ptr(), gid as libc::gid_t);
+                }
+                if libc::setgid(gid) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let _ = cmd.spawn();
+}
+
+fn lookup_passwd_user(name: &str) -> Option<(u32, u32, String)> {
+    let content = fs::read_to_string("/etc/passwd").ok()?;
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() >= 6 && parts[0] == name {
+            let uid = parts[2].parse().ok()?;
+            let gid = parts[3].parse().ok()?;
+            return Some((uid, gid, parts[5].to_owned()));
+        }
+    }
+    None
+}
+
+fn detect_wayland_socket(runtime_dir: &str) -> Option<String> {
+    let entries = fs::read_dir(runtime_dir).ok()?;
+    let mut sockets: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    sockets.sort();
+    sockets.into_iter().next()
 }

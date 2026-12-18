@@ -45,6 +45,8 @@ pub struct DeviceConfig {
     pub workers: usize,
     /// Handshakes per second allowed before cookies are required. Zero is invalid.
     pub handshake_rate_limit: u64,
+    /// Optional Linux socket firewall mark (`SO_MARK`) applied to UDP sockets.
+    pub fwmark: Option<u32>,
 }
 
 impl DeviceConfig {
@@ -59,6 +61,7 @@ impl DeviceConfig {
             workers: std::thread::available_parallelism()
                 .map_or(DEFAULT_WORKERS, |count| count.get().min(MAX_WORKERS)),
             handshake_rate_limit: DEFAULT_HANDSHAKE_RATE_LIMIT,
+            fwmark: None,
         }
     }
 }
@@ -194,7 +197,12 @@ impl Device {
     /// Create the interface, bind UDP and start the configured workers.
     pub fn new(config: DeviceConfig) -> Result<Self, DeviceError> {
         Self::with_io(config, |config| {
-            PacketIo::open(config.listen, &config.tun_name, config.dual_stack)
+            PacketIo::open(
+                config.listen,
+                &config.tun_name,
+                config.dual_stack,
+                config.fwmark,
+            )
         })
     }
 
@@ -332,6 +340,11 @@ impl Device {
             if replace_tunnel {
                 let replacement =
                     self.build_peer(&config, keepalive, requested_endpoint.or(old_endpoint))?;
+                {
+                    let mut old_runtime = lock(&existing.runtime);
+                    let mut new_runtime = lock(&replacement.runtime);
+                    new_runtime.path = std::mem::take(&mut old_runtime.path);
+                }
                 write_lock(&self.state).replace_peer(&existing, replacement, allowed_ips);
             } else {
                 let mut state = write_lock(&self.state);
@@ -378,19 +391,7 @@ impl Device {
         key: &PeerKey,
         candidates: Vec<SocketAddr>,
     ) -> Result<(), DeviceError> {
-        if candidates.len() > 8
-            || candidates.iter().any(|e| {
-                e.port() == 0
-                    || e.ip().is_unspecified()
-                    || e.ip().is_multicast()
-                    || e.ip() == std::net::Ipv4Addr::BROADCAST
-            })
-        {
-            return Err(DeviceError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid endpoint candidates",
-            )));
-        }
+        validate_endpoints(&candidates, false, "invalid endpoint candidates")?;
         let _management = lock(&self.management);
         let peer = self.peer(key)?;
         lock(&peer.runtime)
@@ -414,13 +415,9 @@ impl Device {
         let io = self.io.as_ref().expect("running device owns its backend");
         let relay = lock(&io.relay);
         let now = std::time::Instant::now();
-        let mut path = runtime
+        Ok(runtime
             .path
-            .selected(now, relay.configured(), relay.ready(now));
-        if path.endpoint.is_none() && !relay.configured() {
-            path.endpoint = runtime.endpoint;
-        }
-        Ok(path)
+            .selected(now, relay.configured(), relay.ready(now)))
     }
 
     /// Set the lifetime of relay transport from the applied map.
@@ -446,6 +443,7 @@ impl Device {
         deadline: std::time::Instant,
     ) -> Result<(), DeviceError> {
         self.ensure_running()?;
+        validate_endpoints(&endpoints, true, "invalid relay endpoints")?;
         let io = self.io.as_ref().expect("running device owns its backend");
         lock(&io.relay).install(session, endpoints, deadline);
         Ok(())
@@ -464,16 +462,7 @@ impl Device {
     /// Start STUN transactions without opening or replacing any transport socket.
     pub fn discover_endpoints(&self, servers: &[SocketAddr]) -> Result<(), DeviceError> {
         self.ensure_running()?;
-        if servers.len() > 8
-            || servers
-                .iter()
-                .any(|e| e.port() == 0 || e.ip().is_unspecified() || e.ip().is_multicast())
-        {
-            return Err(DeviceError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid STUN servers",
-            )));
-        }
+        validate_endpoints(servers, false, "invalid STUN servers")?;
         let io = self.io.as_ref().expect("running backend");
         let requests = lock(&io.discovery).start(servers)?;
         for (server, packet) in requests {
@@ -533,7 +522,7 @@ impl Device {
         if !runtime.pending_handshake {
             return;
         }
-        let mut buffer = vec![0; MAX_DATAGRAM_SIZE];
+        let mut buffer = [0u8; 256];
         if let Some(packet) = prepare_pending_handshake(runtime, &mut buffer) {
             let result = self
                 .io
@@ -676,6 +665,28 @@ impl Drop for Device {
     }
 }
 
+fn validate_endpoints(
+    endpoints: &[SocketAddr],
+    require_non_empty: bool,
+    message: &'static str,
+) -> Result<(), DeviceError> {
+    if (require_non_empty && endpoints.is_empty())
+        || endpoints.len() > 8
+        || endpoints.iter().any(|e| {
+            e.port() == 0
+                || e.ip().is_unspecified()
+                || e.ip().is_multicast()
+                || e.ip() == std::net::Ipv4Addr::BROADCAST
+        })
+    {
+        return Err(DeviceError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            message,
+        )));
+    }
+    Ok(())
+}
+
 // Recover poisoned locks so one panic does not make device cleanup impossible.
 pub(crate) fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -742,7 +753,7 @@ mod p2p_tests {
         loop {
             device.health().unwrap();
             let path = device.peer_path(key).unwrap();
-            if path.state == "direct" && path.endpoint == Some(endpoint) {
+            if path == crate::PeerPath::Direct(endpoint) {
                 break;
             }
             assert!(
@@ -860,7 +871,7 @@ mod p2p_tests {
             let until = Instant::now() + Duration::from_secs(12);
             loop {
                 let (left, right) = paths();
-                if left.state == expected && right.state == expected {
+                if left.as_str() == expected && right.as_str() == expected {
                     break;
                 }
                 assert!(
@@ -940,7 +951,7 @@ mod p2p_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(a.discovered_endpoints().unwrap(), [source]);
-        assert_eq!(a.peer_path(&b.public_key()).unwrap().state, "offline");
+        assert_eq!(a.peer_path(&b.public_key()).unwrap(), crate::PeerPath::Offline);
         // A forged transport packet with a real receiver index cannot verify or redirect a path.
         let mut forged = vec![0; 32];
         forged[..4].copy_from_slice(&4u32.to_le_bytes());
@@ -948,8 +959,8 @@ mod p2p_tests {
         forged[4..8].copy_from_slice(&index.to_le_bytes());
         server.send_to(&forged, source).unwrap();
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(a.peer_path(&b.public_key()).unwrap().state, "offline");
-        assert!(a.peer_path(&b.public_key()).unwrap().endpoint.is_none());
+        assert_eq!(a.peer_path(&b.public_key()).unwrap(), crate::PeerPath::Offline);
+        assert!(a.peer_path(&b.public_key()).unwrap().endpoint().is_none());
         // An unreachable first candidate must not prevent the second from working.
         let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
         a.set_peer_candidates(

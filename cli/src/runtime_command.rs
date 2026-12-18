@@ -151,11 +151,13 @@ pub(crate) fn run_command(args: &[String]) -> Result<(), String> {
         "private-key-file",
         defaults::PRIVATE_KEY_FILE,
     ));
+    let profile_path = private_key_file.with_extension("profile.json");
     let profile_exists = options.is_empty()
-        && private_key_file
-            .with_extension("profile.json")
-            .try_exists()
-            .map_err(|e| e.to_string())?;
+        && match fs::symlink_metadata(&profile_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.to_string()),
+        };
     let private_key = load_startup_key(private_key_file, !profile_exists)?;
     portal_runtime::run(RuntimeConfig {
         config_file: None,

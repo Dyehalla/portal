@@ -18,14 +18,13 @@ impl Discovery {
     }
 
     pub fn start(&mut self, servers: &[SocketAddr]) -> std::io::Result<Vec<(SocketAddr, Vec<u8>)>> {
-        use std::io::Read;
+        use rand::RngCore;
         self.requests.clear();
         self.results.clear();
-        let mut random = std::fs::File::open("/dev/urandom")?;
         let mut output = Vec::new();
         for server in servers.iter().take(8) {
             let mut id = [0; 12];
-            random.read_exact(&mut id)?;
+            rand::rngs::OsRng.fill_bytes(&mut id);
             let mut packet = vec![0, 1, 0, 0];
             packet.extend_from_slice(&COOKIE);
             packet.extend_from_slice(&id);
@@ -49,13 +48,17 @@ impl Discovery {
     }
 
     pub fn receive(&mut self, source: SocketAddr, packet: &[u8]) -> bool {
-        if packet.len() < 20 || packet[4..8] != COOKIE {
+        if self.requests.is_empty()
+            || packet.len() < 20
+            || packet[..2] != [1, 1]
+            || packet[4..8] != COOKIE
+        {
             return false;
         }
         let Some(index) = self.requests.iter().position(|(server, id, sent)| {
             *server == source && packet[8..20] == *id && sent.elapsed() < Duration::from_secs(5)
         }) else {
-            return true;
+            return false;
         };
         if let Some(endpoint) = mapped_address(packet) {
             self.requests.swap_remove(index);
